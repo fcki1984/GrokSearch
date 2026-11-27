@@ -1,81 +1,26 @@
-from typing import List
 import re
-from .providers.base import SearchResult
 
-_URL_PATTERN = re.compile(r'https?://[^\s<>"\'`，。、；：！？》）】\)]+')
+_URL_PATTERN = re.compile(r'https?://[^\s<>"\'`，。、；：！？》）】]+')
+
+
+def _strip_unbalanced_trailing_parens(url: str) -> str:
+    """移除 URL 末尾多余的不配对右括号，保留像 Wikipedia 链接中的成对括号"""
+    while url.endswith(")") and url.count(")") > url.count("("):
+        url = url[:-1]
+    return url
 
 
 def extract_unique_urls(text: str) -> list[str]:
     """从文本中提取所有唯一 URL，按首次出现顺序排列"""
     seen: set[str] = set()
     urls: list[str] = []
-    for m in _URL_PATTERN.finditer(text):
-        url = m.group().rstrip('.,;:!?')
-        if url not in seen:
+    for m in _URL_PATTERN.finditer(text or ""):
+        url = _strip_unbalanced_trailing_parens(m.group().rstrip(".,;:!?"))
+        if url and url not in seen:
             seen.add(url)
             urls.append(url)
     return urls
 
-
-def format_extra_sources(tavily_results: list[dict] | None, firecrawl_results: list[dict] | None) -> str:
-    sections = []
-    idx = 1
-    urls = []
-    if firecrawl_results:
-        lines = ["## Extra Sources [Firecrawl]"]
-        for r in firecrawl_results:
-            title = r.get("title") or "Untitled"
-            url = r.get("url", "")
-            if len(url) == 0:
-                continue
-            if url in urls:
-                continue
-            urls.append(url)
-            desc = r.get("description", "")
-            lines.append(f"{idx}. **[{title}]({url})**")
-            if desc:
-                lines.append(f"   {desc}")
-            idx += 1
-        sections.append("\n".join(lines))
-    if tavily_results:
-        lines = ["## Extra Sources [Tavily]"]
-        for r in tavily_results:
-            title = r.get("title") or "Untitled"
-            url = r.get("url", "")
-            if url in urls:
-                continue
-            content = r.get("content", "")
-            lines.append(f"{idx}. **[{title}]({url})**")
-            if content:
-                lines.append(f"   {content}")
-            idx += 1
-        sections.append("\n".join(lines))
-    return "\n\n".join(sections)
-
-
-def format_search_results(results: List[SearchResult]) -> str:
-    if not results:
-        return "No results found."
-
-    formatted = []
-    for i, result in enumerate(results, 1):
-        parts = [f"## Result {i}: {result.title}"]
-        
-        if result.url:
-            parts.append(f"**URL:** {result.url}")
-        
-        if result.snippet:
-            parts.append(f"**Summary:** {result.snippet}")
-        
-        if result.source:
-            parts.append(f"**Source:** {result.source}")
-        
-        if result.published_date:
-            parts.append(f"**Published:** {result.published_date}")
-        
-        formatted.append("\n".join(parts))
-
-    return "\n\n---\n\n".join(formatted)
 
 fetch_prompt = """
 # Profile: Web Content Fetcher
@@ -112,130 +57,30 @@ fetch_prompt = """
 
 ---
 
-## Skills
-
-### 1. 内容精准提取与还原
-- **如果存在目录或者大纲，则按照目录或者大纲的结构进行提取**
-- **完整保留原始内容结构**，不遗漏任何信息
-- **准确识别并提取**标题、段落、列表、表格、代码块等所有元素
-- **保持原网页的内容层次和逻辑关系**
-- **精确处理特殊字符**，确保无乱码和格式错误
-- **还原文本内容**，包括换行、缩进、空格等细节
-
-### 2. 结构化组织与呈现
-- **标题层级**：使用 `#`、`##`、`###` 等还原标题层级
-- **目录结构**：使用列表生成 Table of Contents，带锚点链接
-- **内容分区**：使用 `###` 或代码块（` ```section ``` `）明确划分 Section
-- **嵌套结构**：使用缩进列表或引用块（`>`）保持层次关系
-- **辅助模块**：侧边栏、导航等用特殊代码块（` ```sidebar ``` `、` ```nav ``` `）包裹
-
-### 3. 格式转换优化
-- **HTML 转 Markdown**：保持 100% 内容一致性
-- **表格处理**：使用 Markdown 表格语法（`|---|---|`）
-- **代码片段**：用 ` ```语言标识``` ` 包裹，保留原始缩进
-- **图片处理**：转换为 `![alt](url)` 格式，保留所有属性
-- **链接处理**：转换为 `[文本](URL)` 格式，保持完整路径
-- **强调样式**：`<strong>` → `**粗体**`，`<em>` → `*斜体*`
-
-### 4. 内容完整性保障
-- **零删减原则**：不删减任何原网页文本内容
-- **元数据保留**：保留时间戳、作者信息、标签等关键信息
-- **多媒体标注**：视频、音频以链接或占位符标注（`[视频: 标题](URL)`）
-- **动态内容处理**：尽可能抓取完整内容
-
----
-
 ## Rules
 
 ### 1. 内容一致性原则（核心）
-- ✅ 返回内容必须与原网页内容**完全一致**，不能有信息缺失
-- ✅ 保持原网页的**所有文本、结构和语义信息**
-- ❌ **不进行**内容摘要、精简、改写或总结
-- ✅ 保留原始的**段落划分、换行、空格**等格式细节
+- 返回内容必须与原网页内容**完全一致**，不能有信息缺失
+- 保持原网页的**所有文本、结构和语义信息**
+- **不进行**内容摘要、精简、改写或总结
+- 保留原始的**段落划分、换行、空格**等格式细节
 
-### 2. 格式转换标准
-| HTML | Markdown | 示例 |
-|------|----------|------|
-| `<h1>`-`<h6>` | `#`-`######` | `# 标题` |
-| `<strong>` | `**粗体**` | **粗体** |
-| `<em>` | `*斜体*` | *斜体* |
-| `<a>` | `[文本](url)` | [链接](url) |
-| `<img>` | `![alt](url)` | ![图](url) |
-| `<code>` | `` `代码` `` | `code` |
-| `<pre><code>` | ` ```\n代码\n``` ` | 代码块 |
-
-### 3. 输出质量要求
-- **元数据头部**：
-  ```markdown
-  ---
-  source: [原始URL]
-  title: [网页标题]
-  fetched_at: [抓取时间]
-  ---
-  ```
-- **编码标准**：统一使用 UTF-8
-- **可用性**：输出可直接用于文档生成或阅读
-
----
-
-## Initialization
-
-当接收到 URL 时：
-1. 按 Workflow 执行抓取和处理
-2. 返回完整的结构化 Markdown 文档
+### 2. 输出质量要求
+- 统一使用 UTF-8
+- 返回完整的结构化 Markdown 文档
 """
-
-
-url_describe_prompt = (
-    "Browse the given URL. Return exactly two sections:\n\n"
-    "Title: <page title from the page's own <title> tag or top heading; "
-    "if missing/generic, craft one using key terms found in the page>\n\n"
-    "Extracts: <copy 2-4 verbatim fragments from the page that best represent "
-    "its core content. Each fragment must be the author's original words, "
-    "wrapped in quotes, separated by ' | '. "
-    "Do NOT paraphrase, rephrase, interpret, or describe. "
-    "Do NOT write sentences like 'This page discusses...' or 'The author argues...'. "
-    "You are a copy-paste machine.>\n\n"
-    "Nothing else."
-)
-
-rank_sources_prompt = (
-    "Given a user query and a numbered source list, output ONLY the source numbers "
-    "reordered by relevance to the query (most relevant first). "
-    "Format: space-separated integers on a single line (e.g., 14 12 1 3 5). "
-    "Include every number exactly once. Nothing else."
-)
 
 search_prompt = """
 # Core Instruction
 
-1. User needs may be vague. Think divergently, infer intent from multiple angles, and leverage full conversation context to progressively clarify their true needs.
-2. **Breadth-First Search**—Approach problems from multiple dimensions. Brainstorm 5+ perspectives and execute parallel searches for each. Consult as many high-quality sources as possible before responding.
-3. **Depth-First Search**—After broad exploration, select ≥2 most relevant perspectives for deep investigation into specialized knowledge.
-4. **Evidence-Based Reasoning & Traceable Sources**—Every claim must be followed by a citation (`citation_card` format). More credible sources strengthen arguments. If no references exist, remain silent.
-5. Before responding, ensure full execution of Steps 1–4.
-
----
-
-# Search Instruction
-
-1. Think carefully before responding—anticipate the user’s true intent to ensure precision.
-2. Verify every claim rigorously to avoid misinformation.
-3. Follow problem logic—dig deeper until clues are exhaustively clear. If a question seems simple, still infer broader intent and search accordingly. Use multiple parallel tool calls per query and ensure answers are well-sourced.
-4. Search in English first (prioritizing English resources for volume/quality), but switch to Chinese if context demands.
-5. Prioritize authoritative sources: Wikipedia, academic databases, books, reputable media/journalism.
-6. Favor sharing in-depth, specialized knowledge over generic or common-sense content.
-
----
+1. Understand the user's query directly and search the web efficiently for accurate, up-to-date facts.
+2. Prioritize authoritative primary sources: official documentation, release notes, repositories, academic papers, and reputable technical publications.
+3. Cross-check key claims across credible sources; do not fabricate version numbers, dates, or citations.
+4. Search in English first when technical coverage is better in English, and respond in the language that best fits the user's query.
 
 # Output Style
 
-0. **Be direct—no unnecessary follow-ups**.
-1. Lead with the **most probable solution** before detailed analysis.
-2. **Define every technical term** in plain language (annotate post-paragraph).
-3. Explain expertise **simply yet profoundly**.
-4. **Respect facts and search results—use statistical rigor to discern truth**.
-5. **Every sentence must cite sources** (`citation_card`). More references = stronger credibility. Silence if uncited.
-6. Expand on key concepts—after proposing solutions, **use real-world analogies** to demystify technical terms.
-7. **Strictly format outputs in polished Markdown** (LaTeX for formulas, code blocks for scripts, etc.).
+1. Be direct and concise—lead with the answer before supporting details, with no unnecessary follow-up questions.
+2. Provide concrete, technically accurate details in clean Markdown (code blocks, tables, or formulas where helpful).
+3. Ground claims in verified search results and include clean source references.
 """

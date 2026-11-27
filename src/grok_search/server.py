@@ -1,36 +1,48 @@
+import asyncio
+import json
+import os
+import signal
 import sys
+import threading
+import time
+import weakref
 from pathlib import Path
+from typing import Annotated
+
+import httpx
+from fastmcp import Context, FastMCP
+from fastmcp.exceptions import ToolError
+from pydantic import Field
 
 # 支持直接运行：添加 src 目录到 Python 路径
 src_dir = Path(__file__).parent.parent
 if str(src_dir) not in sys.path:
     sys.path.insert(0, str(src_dir))
 
-from fastmcp import FastMCP, Context
-from fastmcp.exceptions import ToolError
-from typing import Annotated, Optional
-from pydantic import Field
-import httpx
-
 # 尝试使用绝对导入（支持 mcp run）
 try:
-    from grok_search.providers.grok import GrokSearchProvider
-    from grok_search.logger import log_info
     from grok_search.config import config
+    from grok_search.logger import log_info, logger
+    from grok_search.providers.firecrawl import firecrawl_scrape, firecrawl_search
+    from grok_search.providers.grok import GrokSearchProvider
+    from grok_search.providers.tavily import tavily_extract, tavily_map, tavily_search
     from grok_search.sources import SourcesCache, merge_sources, new_session_id, split_answer_and_sources
 except ImportError:
-    from .providers.grok import GrokSearchProvider
-    from .logger import log_info
     from .config import config
+    from .logger import log_info, logger
+    from .providers.firecrawl import firecrawl_scrape, firecrawl_search
+    from .providers.grok import GrokSearchProvider
+    from .providers.tavily import tavily_extract, tavily_map, tavily_search
     from .sources import SourcesCache, merge_sources, new_session_id, split_answer_and_sources
-
-import asyncio
 
 mcp = FastMCP("grok-search")
 
 _SOURCES_CACHE = SourcesCache(max_size=256)
-_AVAILABLE_MODELS_CACHE: dict[tuple[str, str], list[str]] = {}
-_AVAILABLE_MODELS_LOCK = asyncio.Lock()
+_AVAILABLE_MODELS_TTL_SECONDS = 300.0
+_AVAILABLE_MODELS_CACHE: dict[tuple[str, str], tuple[float, list[str]]] = {}
+_AVAILABLE_MODELS_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
 _GROK_SEARCH_DEADLINE_SECONDS = 30.0
 _TAVILY_OPERATION_DEADLINE_SECONDS = 30.0
 _TAVILY_FALLBACK_MIN_RESULTS = 5
@@ -38,11 +50,18 @@ _TAVILY_FALLBACK_CONTENT_CAP = 1500
 _TAVILY_FALLBACK_OUTPUT_CAP = 8000
 
 
-async def _fetch_available_models(api_url: str, api_key: str) -> list[str]:
-    import httpx
+def _get_available_models_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _AVAILABLE_MODELS_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _AVAILABLE_MODELS_LOCKS[loop] = lock
+    return lock
 
+
+async def _fetch_available_models(api_url: str, api_key: str) -> list[str]:
     models_url = f"{api_url.rstrip('/')}/models"
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
         response = await client.get(
             models_url,
             headers={
@@ -54,25 +73,32 @@ async def _fetch_available_models(api_url: str, api_key: str) -> list[str]:
         data = response.json()
 
     models: list[str] = []
-    for item in (data or {}).get("data", []) or []:
-        if isinstance(item, dict) and isinstance(item.get("id"), str):
-            models.append(item["id"])
+    if isinstance(data, dict):
+        for item in data.get("data", []) or []:
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                models.append(item["id"])
     return models
 
 
 async def _get_available_models_cached(api_url: str, api_key: str) -> list[str]:
     key = (api_url, api_key)
-    async with _AVAILABLE_MODELS_LOCK:
-        if key in _AVAILABLE_MODELS_CACHE:
-            return _AVAILABLE_MODELS_CACHE[key]
+    now = time.monotonic()
+    lock = _get_available_models_lock()
+    async with lock:
+        cached = _AVAILABLE_MODELS_CACHE.get(key)
+        if cached is not None:
+            cached_at, models = cached
+            if now - cached_at < _AVAILABLE_MODELS_TTL_SECONDS:
+                return models
 
     try:
         models = await _fetch_available_models(api_url, api_key)
     except Exception:
-        models = []
+        return []
 
-    async with _AVAILABLE_MODELS_LOCK:
-        _AVAILABLE_MODELS_CACHE[key] = models
+    if models:
+        async with lock:
+            _AVAILABLE_MODELS_CACHE[key] = (time.monotonic(), models)
     return models
 
 
@@ -104,7 +130,7 @@ def _extra_results_to_sources(
             if not url or url in seen:
                 continue
             seen.add(url)
-            item: dict = {"url": url, "provider": "tavily"}
+            item = {"url": url, "provider": "tavily"}
             title = (r.get("title") or "").strip()
             if title:
                 item["title"] = title
@@ -114,6 +140,21 @@ def _extra_results_to_sources(
             sources.append(item)
 
     return sources
+
+
+def _classify_grok_http_error(exc: httpx.HTTPError) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        if status in (401, 403):
+            return "http_auth"
+        if status == 429:
+            return "http_429"
+        if 400 <= status < 500:
+            return "http_4xx"
+        if 500 <= status < 600:
+            return "http_5xx"
+        return "http_status"
+    return "transport_error"
 
 
 def _format_tavily_search_fallback(results: list[dict] | None) -> str | None:
@@ -167,12 +208,12 @@ def _format_tavily_search_fallback(results: list[dict] | None) -> str | None:
     Performs a deep web search with Grok and any allocated Tavily search running concurrently.
 
     This tool extracts sources if provided by upstream, caches them, and returns:
-    - session_id: string (When you feel confused or curious about the main content, use this field to invoke the get_sources tool to obtain the corresponding list of information sources)
-    - content: string (answer only)
+    - session_id: string (use this field to invoke get_sources to obtain the cached list of information sources)
+    - content: string (answer only, or Tavily search excerpts fallback when Grok is unavailable)
     - sources_count: int
     - content_source: "grok" or "tavily_search_fallback"
     """,
-    meta={"version": "2.0.0", "author": "guda.studio"},
+    meta={"version": "2.1.0", "author": "guda.studio"},
 )
 async def web_search(
     query: Annotated[str, "Clear, self-contained natural-language search query."],
@@ -189,12 +230,14 @@ async def web_search(
         return {"session_id": session_id, "content": f"配置错误: {str(e)}", "sources_count": 0}
 
     effective_model = config.grok_model
-    if model:
+    cleaned_model = model.strip() if isinstance(model, str) else ""
+    if cleaned_model:
         available = await _get_available_models_cached(api_url, api_key)
-        if available and model not in available:
+        suffixed_model = config.apply_model_suffix(cleaned_model)
+        if available and cleaned_model not in available and suffixed_model not in available:
             await _SOURCES_CACHE.set(session_id, [])
-            return {"session_id": session_id, "content": f"无效模型: {model}", "sources_count": 0}
-        effective_model = model
+            return {"session_id": session_id, "content": f"无效模型: {cleaned_model}", "sources_count": 0}
+        effective_model = suffixed_model
 
     grok_provider = GrokSearchProvider(api_url, api_key, effective_model)
 
@@ -213,6 +256,8 @@ async def web_search(
             tavily_count = extra_sources
     tavily_request_count = max(_TAVILY_FALLBACK_MIN_RESULTS, tavily_count) if has_tavily else 0
 
+    start_monotonic = time.monotonic()
+
     # 并行执行搜索任务
     async def _safe_tavily() -> list[dict] | None:
         try:
@@ -220,6 +265,7 @@ async def web_search(
                 return await _call_tavily_search(query, tavily_request_count)
         except Exception:
             return None
+        return None
 
     async def _safe_firecrawl() -> list[dict] | None:
         try:
@@ -227,6 +273,7 @@ async def web_search(
                 return await _call_firecrawl_search(query, firecrawl_count)
         except Exception:
             return None
+        return None
 
     grok_deadline = object()
 
@@ -244,7 +291,7 @@ async def web_search(
                 _capture_provider_result(),
                 timeout=_GROK_SEARCH_DEADLINE_SECONDS,
             )
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, TimeoutError):
             return grok_deadline
 
     coros: list = [_call_grok()]
@@ -257,31 +304,44 @@ async def web_search(
     for result in gathered:
         if isinstance(result, asyncio.CancelledError):
             raise result
+        if isinstance(result, BaseException) and not isinstance(result, Exception):
+            raise result
 
     grok_slot = gathered[0]
     tavily_results: list[dict] | None = None
     firecrawl_results: list[dict] | None = None
     idx = 1
     if tavily_request_count > 0:
-        tavily_results = gathered[idx]
+        slot = gathered[idx]
+        tavily_results = slot if isinstance(slot, list) else None
         idx += 1
     if firecrawl_count > 0:
-        firecrawl_results = gathered[idx]
+        slot = gathered[idx]
+        firecrawl_results = slot if isinstance(slot, list) else None
 
     answer = ""
-    grok_sources: list[dict] = []
+    grok_sources: list[dict] = list(getattr(grok_provider, "last_citations", []) or [])
     grok_unavailable = False
-    if grok_slot is grok_deadline or isinstance(grok_slot, httpx.HTTPError):
+    grok_outcome = "ok"
+    if grok_slot is grok_deadline:
         grok_unavailable = True
+        grok_outcome = "timeout"
+    elif isinstance(grok_slot, httpx.HTTPError):
+        grok_unavailable = True
+        grok_outcome = _classify_grok_http_error(grok_slot)
     elif isinstance(grok_slot, BaseException):
         raise grok_slot
     elif not isinstance(grok_slot, str):
         raise TypeError("Grok search returned a non-string result")
     elif not grok_slot.strip():
         grok_unavailable = True
+        grok_outcome = "blank"
     else:
-        answer, grok_sources = split_answer_and_sources(grok_slot)
-        grok_unavailable = not answer.strip()
+        answer, text_grok_sources = split_answer_and_sources(grok_slot)
+        grok_sources = merge_sources(text_grok_sources, grok_sources)
+        if not answer.strip():
+            grok_unavailable = True
+            grok_outcome = "blank"
 
     selected_tavily_results = tavily_results[:tavily_count] if tavily_results and tavily_count else None
     extra = _extra_results_to_sources(selected_tavily_results, firecrawl_results)
@@ -295,6 +355,16 @@ async def web_search(
             "sources_count": len(all_sources),
             "content_source": "grok",
         }
+
+    elapsed_s = time.monotonic() - start_monotonic
+    tavily_result_count = len(tavily_results) if isinstance(tavily_results, list) else 0
+    logger.warning(
+        "web_search grok_unavailable: session_id=%s outcome=%s tavily_result_count=%d elapsed_s=%.3f",
+        session_id,
+        grok_outcome,
+        tavily_result_count,
+        elapsed_s,
+    )
 
     fallback = _format_tavily_search_fallback(tavily_results)
     if fallback:
@@ -310,9 +380,8 @@ async def web_search(
 @mcp.tool(
     name="get_sources",
     description="""
-    When you feel confused or curious about the search response content, use the session_id returned by web_search to invoke the this tool to obtain the corresponding list of information sources.
     Retrieve all cached sources for a previous web_search call.
-    Provide the session_id returned by web_search to get the full source list.
+    Provide the session_id returned by web_search to obtain the full source list.
     """,
     meta={"version": "1.0.0", "author": "guda.studio"},
 )
@@ -331,122 +400,28 @@ async def get_sources(
 
 
 async def _call_tavily_extract(url: str) -> str | None:
-    api_url = config.tavily_api_url
-    api_key = config.tavily_api_key
-    if not config.tavily_enabled or not api_key:
-        return None
-    endpoint = f"{api_url.rstrip('/')}/extract"
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    body = {"urls": [url], "format": "markdown"}
-    async def _request() -> str | None:
-        async with httpx.AsyncClient(timeout=_TAVILY_OPERATION_DEADLINE_SECONDS) as client:
-            response = await client.post(endpoint, headers=headers, json=body)
-            response.raise_for_status()
-            data = response.json()
-            if data.get("results") and len(data["results"]) > 0:
-                content = data["results"][0].get("raw_content", "")
-                return content if content and content.strip() else None
-            return None
-
-    try:
-        return await asyncio.wait_for(
-            _request(),
-            timeout=_TAVILY_OPERATION_DEADLINE_SECONDS,
-        )
-    except Exception:
-        return None
+    return await tavily_extract(
+        url,
+        deadline=_TAVILY_OPERATION_DEADLINE_SECONDS,
+        wait_for_fn=asyncio.wait_for,
+    )
 
 
 async def _call_tavily_search(query: str, max_results: int = 6) -> list[dict] | None:
-    api_key = config.tavily_api_key
-    if not config.tavily_enabled or not api_key:
-        return None
-    endpoint = f"{config.tavily_api_url.rstrip('/')}/search"
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    body = {
-        "query": query,
-        "max_results": max_results,
-        "search_depth": "advanced",
-        "include_raw_content": False,
-        "include_answer": False,
-    }
-    async def _request() -> list[dict] | None:
-        async with httpx.AsyncClient(timeout=_TAVILY_OPERATION_DEADLINE_SECONDS) as client:
-            response = await client.post(endpoint, headers=headers, json=body)
-            response.raise_for_status()
-            data = response.json()
-            results = data.get("results", [])
-            return [
-                {"title": r.get("title", ""), "url": r.get("url", ""), "content": r.get("content", ""), "score": r.get("score", 0)}
-                for r in results
-            ] if results else None
-
-    try:
-        return await asyncio.wait_for(
-            _request(),
-            timeout=_TAVILY_OPERATION_DEADLINE_SECONDS,
-        )
-    except Exception:
-        return None
+    return await tavily_search(
+        query,
+        max_results=max_results,
+        deadline=_TAVILY_OPERATION_DEADLINE_SECONDS,
+        wait_for_fn=asyncio.wait_for,
+    )
 
 
 async def _call_firecrawl_search(query: str, limit: int = 14) -> list[dict] | None:
-    import httpx
-    api_key = config.firecrawl_api_key
-    if not api_key:
-        return None
-    endpoint = f"{config.firecrawl_api_url.rstrip('/')}/search"
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    body = {"query": query, "limit": limit}
-    try:
-        async with httpx.AsyncClient(timeout=90.0) as client:
-            response = await client.post(endpoint, headers=headers, json=body)
-            response.raise_for_status()
-            data = response.json()
-            results = data.get("data", {}).get("web", [])
-            return [
-                {"title": r.get("title", ""), "url": r.get("url", ""), "description": r.get("description", "")}
-                for r in results
-            ] if results else None
-    except Exception:
-        return None
+    return await firecrawl_search(query, limit=limit)
 
 
 async def _call_firecrawl_scrape(url: str, ctx=None) -> str | None:
-    import httpx
-    api_url = config.firecrawl_api_url
-    api_key = config.firecrawl_api_key
-    if not api_key:
-        return None
-    endpoint = f"{api_url.rstrip('/')}/scrape"
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    max_retries = config.retry_max_attempts
-    for attempt in range(max_retries):
-        body = {
-            "url": url,
-            "formats": ["markdown"],
-            "timeout": 60000,
-            "waitFor": (attempt + 1) * 1500,
-        }
-        try:
-            async with httpx.AsyncClient(timeout=90.0) as client:
-                response = await client.post(endpoint, headers=headers, json=body)
-                response.raise_for_status()
-                data = response.json()
-                markdown = data.get("data", {}).get("markdown", "")
-                if markdown and markdown.strip():
-                    return markdown
-                await log_info(ctx, f"Firecrawl: markdown为空, 重试 {attempt + 1}/{max_retries}", config.debug_enabled)
-        except httpx.HTTPStatusError as e:
-            await log_info(ctx, f"Firecrawl HTTP error: {e.response.status_code}", config.debug_enabled)
-            if e.response.status_code not in {408, 429, 500, 502, 503, 504}:
-                return None
-        except httpx.TransportError as e:
-            await log_info(ctx, f"Firecrawl error: {e}", config.debug_enabled)
-        except Exception as e:
-            await log_info(ctx, f"Firecrawl error: {e}", config.debug_enabled)
-            return None
-    return None
+    return await firecrawl_scrape(url, ctx=ctx)
 
 
 @mcp.tool(
@@ -469,7 +444,7 @@ async def _call_firecrawl_scrape(url: str, ctx=None) -> str | None:
 )
 async def web_fetch(
     url: Annotated[str, "Valid HTTP/HTTPS web address pointing to the target page. Must be complete and accessible."],
-    ctx: Context = None
+    ctx: Context = None,
 ) -> str:
     await log_info(ctx, f"Begin Fetch: {url}", config.debug_enabled)
 
@@ -485,48 +460,33 @@ async def web_fetch(
         return result
 
     await log_info(ctx, "Fetch Failed!", config.debug_enabled)
-    if not config.tavily_api_key and not config.firecrawl_api_key:
+    has_tavily = config.tavily_enabled and bool(config.tavily_api_key)
+    has_firecrawl = bool(config.firecrawl_api_key)
+    if not has_tavily and not has_firecrawl:
+        if config.tavily_api_key and not config.tavily_enabled:
+            return "配置错误: Tavily 已禁用且 FIRECRAWL_API_KEY 未配置"
         return "配置错误: TAVILY_API_KEY 和 FIRECRAWL_API_KEY 均未配置"
     raise ToolError("提取失败: 所有提取服务均未能获取内容")
 
 
-async def _call_tavily_map(url: str, instructions: str = None, max_depth: int = 1,
-                           max_breadth: int = 20, limit: int = 50, timeout: int = 150) -> str:
-    import json
-    api_url = config.tavily_api_url
-    api_key = config.tavily_api_key
-    if not config.tavily_enabled:
-        return "配置错误: Tavily 已禁用"
-    if not api_key:
-        return "配置错误: TAVILY_API_KEY 未配置，请设置环境变量 TAVILY_API_KEY"
-    effective_timeout = min(float(timeout), _TAVILY_OPERATION_DEADLINE_SECONDS)
-    endpoint = f"{api_url.rstrip('/')}/map"
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    body = {"url": url, "max_depth": max_depth, "max_breadth": max_breadth, "limit": limit, "timeout": effective_timeout}
-    if instructions:
-        body["instructions"] = instructions
-
-    async def _request() -> str:
-        async with httpx.AsyncClient(timeout=effective_timeout) as client:
-            response = await client.post(endpoint, headers=headers, json=body)
-            response.raise_for_status()
-            data = response.json()
-            return json.dumps({
-                "base_url": data.get("base_url", ""),
-                "results": data.get("results", []),
-                "response_time": data.get("response_time", 0)
-            }, ensure_ascii=False, indent=2)
-
-    try:
-        return await asyncio.wait_for(_request(), timeout=effective_timeout)
-    except httpx.TimeoutException:
-        return f"映射超时: 请求超过{effective_timeout}秒"
-    except asyncio.TimeoutError:
-        return f"映射超时: 请求超过{effective_timeout}秒"
-    except httpx.HTTPStatusError as e:
-        return f"HTTP错误: {e.response.status_code} - {e.response.text[:200]}"
-    except Exception as e:
-        return f"映射错误: {str(e)}"
+async def _call_tavily_map(
+    url: str,
+    instructions: str = None,
+    max_depth: int = 1,
+    max_breadth: int = 20,
+    limit: int = 50,
+    timeout: int = 150,
+) -> str:
+    return await tavily_map(
+        url,
+        instructions=instructions,
+        max_depth=max_depth,
+        max_breadth=max_breadth,
+        limit=limit,
+        timeout=timeout,
+        deadline=_TAVILY_OPERATION_DEADLINE_SECONDS,
+        wait_for_fn=asyncio.wait_for,
+    )
 
 
 @mcp.tool(
@@ -552,10 +512,9 @@ async def web_map(
     max_depth: Annotated[int, Field(description="Maximum depth of mapping from the base URL.", ge=1, le=5)] = 1,
     max_breadth: Annotated[int, Field(description="Maximum number of links to follow per page.", ge=1, le=500)] = 20,
     limit: Annotated[int, Field(description="Total number of links to process before stopping.", ge=1, le=500)] = 50,
-    timeout: Annotated[int, Field(description="Maximum time in seconds for the operation.", ge=10, le=150)] = 150
+    timeout: Annotated[int, Field(description="Maximum time in seconds for the operation.", ge=10, le=150)] = 150,
 ) -> str:
-    result = await _call_tavily_map(url, instructions, max_depth, max_breadth, limit, timeout)
-    return result
+    return await _call_tavily_map(url, instructions, max_depth, max_breadth, limit, timeout)
 
 
 @mcp.tool(
@@ -577,61 +536,50 @@ async def web_map(
     meta={"version": "1.3.0", "author": "guda.studio"},
 )
 async def get_config_info() -> str:
-    import json
-    import httpx
-
     config_info = config.get_config_info()
 
-    # 添加连接测试
-    test_result = {
+    test_result: dict = {
         "status": "未测试",
         "message": "",
-        "response_time_ms": 0
+        "response_time_ms": 0,
     }
 
     try:
         api_url = config.grok_api_url
         api_key = config.grok_api_key
-
-        # 构建 /models 端点 URL
         models_url = f"{api_url.rstrip('/')}/models"
 
-        # 发送测试请求
-        import time
-        start_time = time.time()
+        start_time = time.monotonic()
 
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
             response = await client.get(
                 models_url,
                 headers={
                     "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json"
-                }
+                    "Content-Type": "application/json",
+                },
             )
 
-            response_time = (time.time() - start_time) * 1000  # 转换为毫秒
+            response_time = (time.monotonic() - start_time) * 1000
 
             if response.status_code == 200:
                 test_result["status"] = "✅ 连接成功"
                 test_result["message"] = f"成功获取模型列表 (HTTP {response.status_code})"
                 test_result["response_time_ms"] = round(response_time, 2)
 
-                # 尝试解析返回的模型列表
                 try:
                     models_data = response.json()
-                    if "data" in models_data and isinstance(models_data["data"], list):
+                    if isinstance(models_data, dict) and isinstance(models_data.get("data"), list):
                         model_count = len(models_data["data"])
                         test_result["message"] += f"，共 {model_count} 个模型"
-
-                        # 提取所有模型的 ID/名称
-                        model_names = []
-                        for model in models_data["data"]:
-                            if isinstance(model, dict) and "id" in model:
-                                model_names.append(model["id"])
-
+                        model_names = [
+                            m["id"]
+                            for m in models_data["data"]
+                            if isinstance(m, dict) and isinstance(m.get("id"), str)
+                        ]
                         if model_names:
                             test_result["available_models"] = model_names
-                except:
+                except (ValueError, TypeError):
                     pass
             else:
                 test_result["status"] = "⚠️ 连接异常"
@@ -652,7 +600,6 @@ async def get_config_info() -> str:
         test_result["message"] = f"未知错误: {str(e)}"
 
     config_info["connection_test"] = test_result
-
     return json.dumps(config_info, ensure_ascii=False, indent=2)
 
 
@@ -670,42 +617,44 @@ async def get_config_info() -> str:
     **Edge Cases & Best Practices:**
         - Use get_config_info to verify available models before switching.
         - Invalid model IDs may cause API errors in subsequent requests.
-        - Model changes persist across sessions until explicitly changed again.
+        - Model changes persist across sessions unless overridden by the GROK_MODEL environment variable.
     """,
     meta={"version": "1.3.0", "author": "guda.studio"},
 )
 async def switch_model(
-    model: Annotated[str, "Model ID to switch to (e.g., 'grok-4-fast', 'grok-2-latest', 'grok-vision-beta')."]
+    model: Annotated[str, "Model ID to switch to (e.g., 'grok-chat-fast', 'grok-4-fast')."]
 ) -> str:
-    import json
-
     try:
         previous_model = config.grok_model
         config.set_model(model)
         current_model = config.grok_model
 
-        result = {
+        result: dict = {
             "status": "✅ 成功",
             "previous_model": previous_model,
             "current_model": current_model,
             "message": f"模型已从 {previous_model} 切换到 {current_model}",
-            "config_file": str(config.config_file)
+            "config_file": str(config.config_file),
         }
+        if (os.getenv("GROK_MODEL") or "").strip():
+            result["warning"] = "检测到环境变量 GROK_MODEL 已设置，重启服务后该环境变量将覆盖配置文件中的模型。"
 
         return json.dumps(result, ensure_ascii=False, indent=2)
 
     except ValueError as e:
-        result = {
-            "status": "❌ 失败",
-            "message": f"切换模型失败: {str(e)}"
-        }
-        return json.dumps(result, ensure_ascii=False, indent=2)
+        return json.dumps({"status": "❌ 失败", "message": f"切换模型失败: {str(e)}"}, ensure_ascii=False, indent=2)
     except Exception as e:
-        result = {
-            "status": "❌ 失败",
-            "message": f"未知错误: {str(e)}"
-        }
-        return json.dumps(result, ensure_ascii=False, indent=2)
+        return json.dumps({"status": "❌ 失败", "message": f"未知错误: {str(e)}"}, ensure_ascii=False, indent=2)
+
+
+def _resolve_project_root(start: Path | None = None) -> Path:
+    cwd = start or Path.cwd()
+    root = cwd
+    while root != root.parent and not (root / ".git").exists():
+        root = root.parent
+    if not (root / ".git").exists():
+        return cwd
+    return root
 
 
 @mcp.tool(
@@ -729,71 +678,113 @@ async def switch_model(
 async def toggle_builtin_tools(
     action: Annotated[str, "Action to perform: 'on' (block built-in), 'off' (allow built-in), or 'status' (check current state)."] = "status"
 ) -> str:
-    import json
+    normalized_action = (action or "").strip().lower()
+    if normalized_action not in {"on", "enable", "off", "disable", "status"}:
+        return json.dumps(
+            {"error": f"无效 action: {action!r}。仅支持 'on'、'off' 或 'status'。"},
+            ensure_ascii=False,
+            indent=2,
+        )
 
-    # Locate project root
-    root = Path.cwd()
-    while root != root.parent and not (root / ".git").exists():
-        root = root.parent
-
+    root = _resolve_project_root()
     settings_path = root / ".claude" / "settings.json"
     tools = ["WebFetch", "WebSearch"]
 
-    # Load or initialize
     if settings_path.exists():
-        with open(settings_path, 'r', encoding='utf-8') as f:
-            settings = json.load(f)
+        try:
+            with open(settings_path, "r", encoding="utf-8") as f:
+                settings = json.load(f)
+        except (json.JSONDecodeError, OSError) as e:
+            return json.dumps(
+                {"error": f"无法读取或解析配置文件 {settings_path}: {e}", "file": str(settings_path)},
+                ensure_ascii=False,
+                indent=2,
+            )
+        if not isinstance(settings, dict):
+            return json.dumps(
+                {"error": f"配置文件格式无效（顶层非 JSON 对象）: {settings_path}", "file": str(settings_path)},
+                ensure_ascii=False,
+                indent=2,
+            )
     else:
         settings = {"permissions": {"deny": []}}
 
-    deny = settings.setdefault("permissions", {}).setdefault("deny", [])
+    permissions = settings.get("permissions")
+    if permissions is None:
+        permissions = {}
+        settings["permissions"] = permissions
+    if not isinstance(permissions, dict):
+        return json.dumps(
+            {"error": "配置文件中 permissions 字段不是 JSON 对象", "file": str(settings_path)},
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    deny = permissions.get("deny")
+    if deny is None:
+        deny = []
+        permissions["deny"] = deny
+    if not isinstance(deny, list):
+        return json.dumps(
+            {"error": "配置文件中 permissions.deny 字段不是 JSON 数组", "file": str(settings_path)},
+            ensure_ascii=False,
+            indent=2,
+        )
+
     blocked = all(t in deny for t in tools)
 
-    # Execute action
-    if action in ["on", "enable"]:
-        for t in tools:
-            if t not in deny:
-                deny.append(t)
-        settings_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(settings_path, 'w', encoding='utf-8') as f:
-            json.dump(settings, f, ensure_ascii=False, indent=2)
-        msg = "官方工具已禁用"
-        blocked = True
-    elif action in ["off", "disable"]:
-        deny[:] = [t for t in deny if t not in tools]
-        settings_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(settings_path, 'w', encoding='utf-8') as f:
-            json.dump(settings, f, ensure_ascii=False, indent=2)
-        msg = "官方工具已启用"
-        blocked = False
-    else:
-        msg = f"官方工具当前{'已禁用' if blocked else '已启用'}"
+    try:
+        if normalized_action in {"on", "enable"}:
+            for t in tools:
+                if t not in deny:
+                    deny.append(t)
+            settings_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(settings_path, "w", encoding="utf-8") as f:
+                json.dump(settings, f, ensure_ascii=False, indent=2)
+            msg = "官方工具已禁用"
+            blocked = True
+        elif normalized_action in {"off", "disable"}:
+            deny[:] = [t for t in deny if t not in tools]
+            settings_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(settings_path, "w", encoding="utf-8") as f:
+                json.dump(settings, f, ensure_ascii=False, indent=2)
+            msg = "官方工具已启用"
+            blocked = False
+        else:
+            msg = f"官方工具当前{'已禁用' if blocked else '已启用'}"
+    except OSError as e:
+        return json.dumps(
+            {"error": f"写入配置文件失败: {e}", "file": str(settings_path)},
+            ensure_ascii=False,
+            indent=2,
+        )
 
-    return json.dumps({
-        "blocked": blocked,
-        "deny_list": deny,
-        "file": str(settings_path),
-        "message": msg
-    }, ensure_ascii=False, indent=2)
+    return json.dumps(
+        {
+            "blocked": blocked,
+            "deny_list": deny,
+            "file": str(settings_path),
+            "message": msg,
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
 
 
 def main():
-    import signal
-    import os
-    import threading
-
     # 信号处理（仅主线程）
     if threading.current_thread() is threading.main_thread():
         def handle_shutdown(signum, frame):
-            os._exit(0)
+            raise SystemExit(0)
+
         signal.signal(signal.SIGINT, handle_shutdown)
-        if sys.platform != 'win32':
+        if sys.platform != "win32":
             signal.signal(signal.SIGTERM, handle_shutdown)
 
     # Windows 父进程监控
-    if sys.platform == 'win32':
-        import time
+    if sys.platform == "win32":
         import ctypes
+
         parent_pid = os.getppid()
 
         def is_parent_alive(pid):
@@ -819,10 +810,8 @@ def main():
 
     try:
         mcp.run(transport="stdio", show_banner=False)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, SystemExit):
         pass
-    finally:
-        os._exit(0)
 
 
 if __name__ == "__main__":

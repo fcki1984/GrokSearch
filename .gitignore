@@ -1,0 +1,26 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# Virtual environments & lockfiles
+.venv/
+venv/
+uv.lock
+
+# Local logs & env/secret files
+logs/
+*.log
+.env
+.env.*
+sub2api-grok-sso-lines.txt
+*.secret
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/

@@ -1,16 +1,17 @@
 import ast
+import asyncio
 import json
 import re
 import uuid
+import weakref
 from collections import OrderedDict
 from typing import Any
 
-import asyncio
-
 from .utils import extract_unique_urls
 
-
-_MD_LINK_PATTERN = re.compile(r"\[([^\]]+)\]\((https?://[^)]+)\)")
+# 支持 URL 中包含平衡括号（如 Wikipedia 链接）
+_MD_LINK_PATTERN = re.compile(r"\[([^\]]+)\]\((https?://(?:[^()\s]+|\([^()\s]*\))+)\)")
+_NEXT_HEADING_PATTERN = re.compile(r"(?m)^#{1,6}\s+\S")
 _SOURCES_HEADING_PATTERN = re.compile(
     r"(?im)^"
     r"(?:#{1,6}\s*)?"
@@ -23,6 +24,7 @@ _SOURCES_HEADING_PATTERN = re.compile(
 _SOURCES_FUNCTION_PATTERN = re.compile(
     r"(?im)(^|\n)\s*(sources|source|citations|citation|references|reference|citation_card|source_cards|source_card)\s*\("
 )
+_PUNCT_ONLY_PATTERN = re.compile(r"^[\s\-–—|:：,，.。;；()（）\[\]*_`~]+$")
 
 
 def new_session_id() -> str:
@@ -32,18 +34,28 @@ def new_session_id() -> str:
 class SourcesCache:
     def __init__(self, max_size: int = 256):
         self._max_size = max_size
-        self._lock = asyncio.Lock()
+        self._locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+            weakref.WeakKeyDictionary()
+        )
         self._cache: OrderedDict[str, list[dict]] = OrderedDict()
 
+    def _get_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[loop] = lock
+        return lock
+
     async def set(self, session_id: str, sources: list[dict]) -> None:
-        async with self._lock:
+        async with self._get_lock():
             self._cache[session_id] = sources
             self._cache.move_to_end(session_id)
             while len(self._cache) > self._max_size:
                 self._cache.popitem(last=False)
 
     async def get(self, session_id: str) -> list[dict] | None:
-        async with self._lock:
+        async with self._get_lock():
             sources = self._cache.get(session_id)
             if sources is None:
                 return None
@@ -52,18 +64,26 @@ class SourcesCache:
 
 
 def merge_sources(*source_lists: list[dict]) -> list[dict]:
-    seen: set[str] = set()
+    by_url: dict[str, dict] = {}
     merged: list[dict] = []
     for sources in source_lists:
         for item in sources or []:
-            url = (item or {}).get("url")
+            if not isinstance(item, dict):
+                continue
+            url = item.get("url")
             if not isinstance(url, str) or not url.strip():
                 continue
-            url = url.strip()
-            if url in seen:
-                continue
-            seen.add(url)
-            merged.append(item)
+            cleaned_url = url.strip()
+            existing = by_url.get(cleaned_url)
+            if existing is None:
+                entry = dict(item)
+                entry["url"] = cleaned_url
+                by_url[cleaned_url] = entry
+                merged.append(entry)
+            else:
+                for field in ("title", "description", "provider"):
+                    if not existing.get(field) and item.get(field):
+                        existing[field] = item[field]
     return merged
 
 
@@ -92,25 +112,41 @@ def split_answer_and_sources(text: str) -> tuple[str, list[dict]]:
 
 
 def _split_function_call_sources(text: str) -> tuple[str, list[dict]] | None:
-    matches = list(_SOURCES_FUNCTION_PATTERN.finditer(text))
-    if not matches:
+    """支持剥离文末连续的一个或多个 sources(...)/citation_card(...) 调用。"""
+    current = text.rstrip()
+    collected_batches: list[list[dict]] = []
+
+    while True:
+        matches = list(_SOURCES_FUNCTION_PATTERN.finditer(current))
+        if not matches:
+            break
+
+        matched_this_round = False
+        for m in reversed(matches):
+            open_paren_idx = m.end() - 1
+            extracted = _extract_balanced_call_at_end(current, open_paren_idx)
+            if not extracted:
+                continue
+
+            _, args_text = extracted
+            sources = _parse_sources_payload(args_text)
+            if not sources:
+                continue
+
+            collected_batches.append(sources)
+            current = current[: m.start()].rstrip()
+            matched_this_round = True
+            break
+
+        if not matched_this_round:
+            break
+
+    if not collected_batches:
         return None
 
-    for m in reversed(matches):
-        open_paren_idx = m.end() - 1
-        extracted = _extract_balanced_call_at_end(text, open_paren_idx)
-        if not extracted:
-            continue
-
-        close_paren_idx, args_text = extracted
-        sources = _parse_sources_payload(args_text)
-        if not sources:
-            continue
-
-        answer = text[: m.start()].rstrip()
-        return answer, sources
-
-    return None
+    collected_batches.reverse()
+    merged = merge_sources(*collected_batches)
+    return current, merged
 
 
 def _extract_balanced_call_at_end(text: str, open_paren_idx: int) -> tuple[int, str] | None:
@@ -144,7 +180,8 @@ def _extract_balanced_call_at_end(text: str, open_paren_idx: int) -> tuple[int, 
         if ch == ")":
             depth -= 1
             if depth == 0:
-                if text[idx + 1 :].strip():
+                trailing = text[idx + 1 :].strip()
+                if trailing and trailing not in (";", "."):
                     return None
                 args_text = text[open_paren_idx + 1 : idx]
                 return idx, args_text
@@ -159,6 +196,10 @@ def _split_heading_sources(text: str) -> tuple[str, list[dict]] | None:
 
     for m in reversed(matches):
         start = m.start()
+        after_heading = text[m.end() :]
+        # 若该标题之后仍有其他 Markdown 章节标题，说明位于正文中间，不可截断后续正文
+        if _NEXT_HEADING_PATTERN.search(after_heading):
+            continue
         sources_text = text[start:]
         sources = _extract_sources_from_text(sources_text)
         if not sources:
@@ -227,12 +268,22 @@ def _split_details_block_sources(text: str) -> tuple[str, list[dict]] | None:
 
 
 def _is_link_only_line(line: str) -> bool:
-    stripped = re.sub(r"^\s*(?:[-*]|\d+\.)\s*", "", line).strip()
+    """仅当整行本质上是纯链接项（不含正文句子）时返回 True，避免误删正文段落。"""
+    stripped = re.sub(r"^\s*(?:[-*•]|\d+[.)]|\[\d+\])\s*", "", line).strip()
     if not stripped:
         return False
-    if stripped.startswith(("http://", "https://")):
-        return True
-    if _MD_LINK_PATTERN.search(stripped):
+
+    has_md_link = bool(_MD_LINK_PATTERN.search(stripped))
+    urls = extract_unique_urls(stripped)
+    if not has_md_link and not urls:
+        return False
+
+    remainder = _MD_LINK_PATTERN.sub("", stripped)
+    for url in urls:
+        remainder = remainder.replace(url, "")
+    remainder = remainder.strip()
+
+    if not remainder or _PUNCT_ONLY_PATTERN.match(remainder):
         return True
     return False
 
@@ -264,7 +315,6 @@ def _parse_sources_payload(payload: str) -> list[dict]:
 
 
 def _normalize_sources(data: Any) -> list[dict]:
-    items: list[Any]
     if isinstance(data, (list, tuple)):
         items = list(data)
     elif isinstance(data, dict):
@@ -300,7 +350,7 @@ def _normalize_sources(data: Any) -> list[dict]:
             if url in seen:
                 continue
             seen.add(url)
-            out: dict = {"url": url}
+            out = {"url": url}
             title = item.get("title") or item.get("name") or item.get("label")
             if isinstance(title, str) and title.strip():
                 out["title"] = title.strip()

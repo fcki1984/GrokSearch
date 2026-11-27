@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.3
+
+### Bug Fixes & Reliability
+- Extracted structured `citations` and `annotations` (`url_citation`) from Grok SSE and non-streaming responses so `web_search` and `get_sources` preserve upstream Grok citations instead of dropping them.
+- Streamlined `search_prompt` to avoid forcing multi-round parallel pre-response searches that frequently pushed first-token latency past upstream 30s empty-stream abort thresholds.
+- Fixed SSE/non-streaming crash (`TypeError`) when `delta.content` or `message.content` is `null`, and stripped trailing slashes from `GROK_API_URL` before appending `/chat/completions`.
+- Fixed `sources.py` stripping prose paragraphs containing inline Markdown links, truncating answers on mid-document headings, and truncating URLs containing balanced parentheses; added multi-loop-safe `asyncio.Lock` and metadata enrichment in `merge_sources`.
+- Fixed `toggle_builtin_tools` escaping to filesystem root `/` outside git repositories, and added `action` validation and malformed JSON/IO error handling.
+- Fixed Firecrawl scrape skipping all attempts when `GROK_RETRY_MAX_ATTEMPTS=0`, added retry backoff, and handled both Firecrawl v1/v2 `data` shapes safely.
+- Fixed `web_fetch` reporting a clear configuration error when `TAVILY_ENABLED=false` and `FIRECRAWL_API_KEY` is unset.
+- Added 300s TTL and per-loop lock to `_AVAILABLE_MODELS_CACHE` without caching failed fetches; applied OpenRouter `:online` suffix to per-request `model` overrides; added sanitized warning logging on Grok unavailability.
+- Switched `grok_search.__init__` to lazy `mcp` export to eliminate `RuntimeWarning` when launching via `python -m grok_search.server`.
+- Hardened `config.py` numeric environment parsing and cross-platform temp log directory fallback, switched `logger.py` to daily log rotation, and replaced abrupt `os._exit(0)` shutdown in `main()`.
+- Added `.gitignore` for local virtualenvs, build/test caches, and secret files.
+
+### Refactoring
+- Extracted Tavily and Firecrawl clients into `providers/tavily.py` and `providers/firecrawl.py` with `follow_redirects=True` while preserving compatibility wrappers in `server.py`.
+- Removed unused dead code and unused prompts from `providers/grok.py`, `providers/base.py`, and `utils.py`.
+
 ## 0.2.2 - 2026-09-12 (task branch, unreleased; no tag)
 
 - `web_fetch` now returns an MCP tool error, rather than successful failure text, when all configured extraction services provide no usable content.

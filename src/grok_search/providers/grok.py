@@ -1,28 +1,28 @@
-import httpx
 import json
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Optional
+
+import httpx
 from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt, wait_random_exponential
 from tenacity.wait import wait_base
-from zoneinfo import ZoneInfo
-from .base import BaseSearchProvider
-from ..utils import search_prompt, fetch_prompt, url_describe_prompt, rank_sources_prompt
-from ..logger import log_info
+
 from ..config import config
+from ..logger import log_debug
+from ..utils import fetch_prompt, search_prompt
+from .base import BaseSearchProvider
+
+RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 
 
 def get_local_time_info() -> str:
     """获取本地时间信息，用于注入到搜索查询中"""
     try:
-        # 尝试获取系统本地时区
         local_tz = datetime.now().astimezone().tzinfo
         local_now = datetime.now(local_tz)
     except Exception:
-        # 降级使用 UTC
         local_now = datetime.now(timezone.utc)
 
-    # 格式化时间信息
     weekdays_cn = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
     weekday = weekdays_cn[local_now.weekday()]
 
@@ -32,42 +32,6 @@ def get_local_time_info() -> str:
         f"- Time: {local_now.strftime('%H:%M:%S')}\n"
         f"- Timezone: {local_now.tzname() or 'Local'}\n"
     )
-
-
-def _needs_time_context(query: str) -> bool:
-    """检查查询是否需要时间上下文"""
-    # 中文时间相关关键词
-    cn_keywords = [
-        "当前", "现在", "今天", "明天", "昨天",
-        "本周", "上周", "下周", "这周",
-        "本月", "上月", "下月", "这个月",
-        "今年", "去年", "明年",
-        "最新", "最近", "近期", "刚刚", "刚才",
-        "实时", "即时", "目前",
-    ]
-    # 英文时间相关关键词
-    en_keywords = [
-        "current", "now", "today", "tomorrow", "yesterday",
-        "this week", "last week", "next week",
-        "this month", "last month", "next month",
-        "this year", "last year", "next year",
-        "latest", "recent", "recently", "just now",
-        "real-time", "realtime", "up-to-date",
-    ]
-
-    query_lower = query.lower()
-
-    for keyword in cn_keywords:
-        if keyword in query:
-            return True
-
-    for keyword in en_keywords:
-        if keyword in query_lower:
-            return True
-
-    return False
-
-RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 
 
 def _is_retryable_exception(exc) -> bool:
@@ -117,40 +81,104 @@ class _WaitWithRetryAfter(wait_base):
             return None
 
 
+def _extract_structured_citations(payload: dict) -> list[dict]:
+    """从 OpenAI/Grok 兼容响应帧中提取 annotations 与 citations 信源。"""
+    extracted: list[dict] = []
+
+    def _add_entry(url_val, title_val=None, desc_val=None) -> None:
+        if not isinstance(url_val, str):
+            return
+        url = url_val.strip()
+        if not url.startswith(("http://", "https://")):
+            return
+        entry: dict = {"url": url, "provider": "grok"}
+        if isinstance(title_val, str) and title_val.strip():
+            entry["title"] = title_val.strip()
+        if isinstance(desc_val, str) and desc_val.strip():
+            entry["description"] = desc_val.strip()
+        extracted.append(entry)
+
+    def _consume_annotations(raw_annotations) -> None:
+        if not isinstance(raw_annotations, list):
+            return
+        for ann in raw_annotations:
+            if not isinstance(ann, dict):
+                continue
+            nested = ann.get("url_citation")
+            if isinstance(nested, dict):
+                _add_entry(
+                    nested.get("url"),
+                    nested.get("title"),
+                    nested.get("content") or nested.get("snippet"),
+                )
+            else:
+                _add_entry(
+                    ann.get("url") or ann.get("href"),
+                    ann.get("title") or ann.get("name"),
+                    ann.get("description") or ann.get("snippet") or ann.get("content"),
+                )
+
+    def _consume_citations(raw_citations) -> None:
+        if not isinstance(raw_citations, list):
+            return
+        for item in raw_citations:
+            if isinstance(item, str):
+                _add_entry(item)
+            elif isinstance(item, dict):
+                _add_entry(
+                    item.get("url") or item.get("href") or item.get("link"),
+                    item.get("title") or item.get("name"),
+                    item.get("description") or item.get("snippet") or item.get("content"),
+                )
+
+    choices = payload.get("choices")
+    if isinstance(choices, list):
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            for container_key in ("delta", "message"):
+                container = choice.get(container_key)
+                if isinstance(container, dict):
+                    _consume_annotations(container.get("annotations"))
+                    _consume_citations(container.get("citations"))
+
+    _consume_annotations(payload.get("annotations"))
+    _consume_citations(payload.get("citations"))
+    return extracted
+
+
 class GrokSearchProvider(BaseSearchProvider):
-    def __init__(self, api_url: str, api_key: str, model: str = "grok-4-fast"):
+    def __init__(self, api_url: str, api_key: str, model: str | None = None):
         super().__init__(api_url, api_key)
-        self.model = model
+        self.model = model or config._DEFAULT_MODEL
+        self.last_citations: list[dict] = []
 
     def get_provider_name(self) -> str:
         return "Grok"
 
-    async def search(self, query: str, platform: str = "", min_results: int = 3, max_results: int = 10, ctx=None) -> str:
+    async def search(self, query: str, platform: str = "", ctx=None) -> str:
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
         platform_prompt = ""
-
         if platform:
-            platform_prompt = "\n\nYou should search the web for the information you need, and focus on these platform: " + platform + "\n"
+            platform_prompt = (
+                "\n\nYou should search the web for the information you need, "
+                f"and focus on these platform: {platform}\n"
+            )
 
         time_context = get_local_time_info() + "\n"
-
         payload = {
             "model": self.model,
             "messages": [
-                {
-                    "role": "system",
-                    "content": search_prompt,
-                },
+                {"role": "system", "content": search_prompt},
                 {"role": "user", "content": time_context + query + platform_prompt},
             ],
             "stream": True,
         }
 
-        await log_info(ctx, f"platform_prompt: { query + platform_prompt}", config.debug_enabled)
-
+        log_debug(f"Grok search prompt prepared (platform={platform!r})")
         return await self._execute_stream_with_retry(headers, payload, ctx, total_attempts=1)
 
     async def fetch(self, url: str, ctx=None) -> str:
@@ -161,25 +189,24 @@ class GrokSearchProvider(BaseSearchProvider):
         payload = {
             "model": self.model,
             "messages": [
-                {
-                    "role": "system",
-                    "content": fetch_prompt,
-                },
-                {"role": "user", "content": url + "\n获取该网页内容并返回其结构化Markdown格式" },
+                {"role": "system", "content": fetch_prompt},
+                {"role": "user", "content": url + "\n获取该网页内容并返回其结构化Markdown格式"},
             ],
             "stream": True,
         }
         return await self._execute_stream_with_retry(headers, payload, ctx)
 
     async def _parse_streaming_response(self, response, ctx=None) -> str:
-        content = ""
-        full_body_buffer = [] 
-        
+        content_parts: list[str] = []
+        full_body_buffer: list[str] = []
+        collected_citations: list[dict] = []
+        self.last_citations = []
+
         async for line in response.aiter_lines():
             line = line.strip()
             if not line:
                 continue
-            
+
             full_body_buffer.append(line)
 
             # 兼容 "data: {...}" 和 "data:{...}" 两种 SSE 格式
@@ -187,29 +214,47 @@ class GrokSearchProvider(BaseSearchProvider):
                 if line in ("data: [DONE]", "data:[DONE]"):
                     continue
                 try:
-                    # 去掉 "data:" 前缀，并去除可能的空格
                     json_str = line[5:].lstrip()
                     data = json.loads(json_str)
-                    choices = data.get("choices", [])
-                    if choices and len(choices) > 0:
-                        delta = choices[0].get("delta", {})
-                        if "content" in delta:
-                            content += delta["content"]
-                except (json.JSONDecodeError, IndexError):
+                    if not isinstance(data, dict):
+                        continue
+                    collected_citations.extend(_extract_structured_citations(data))
+                    choices = data.get("choices")
+                    if isinstance(choices, list) and choices:
+                        first = choices[0]
+                        delta = first.get("delta") if isinstance(first, dict) else None
+                        if isinstance(delta, dict):
+                            chunk = delta.get("content")
+                            if isinstance(chunk, str):
+                                content_parts.append(chunk)
+                except (json.JSONDecodeError, IndexError, TypeError):
                     continue
-                
+
+        content = "".join(content_parts)
+
         if not content and full_body_buffer:
             try:
                 full_text = "".join(full_body_buffer)
                 data = json.loads(full_text)
-                if "choices" in data and len(data["choices"]) > 0:
-                    message = data["choices"][0].get("message", {})
-                    content = message.get("content", "")
-            except json.JSONDecodeError:
+                if isinstance(data, dict):
+                    collected_citations.extend(_extract_structured_citations(data))
+                    choices = data.get("choices")
+                    if isinstance(choices, list) and choices:
+                        first = choices[0]
+                        message = first.get("message") if isinstance(first, dict) else None
+                        if isinstance(message, dict):
+                            msg_content = message.get("content")
+                            if isinstance(msg_content, str):
+                                content = msg_content
+            except (json.JSONDecodeError, TypeError):
                 pass
-        
-        await log_info(ctx, f"content: {content}", config.debug_enabled)
 
+        if collected_citations:
+            from ..sources import merge_sources
+
+            self.last_citations = merge_sources(collected_citations)
+
+        log_debug(f"Grok response length={len(content)}, citations={len(self.last_citations)}")
         return content
 
     async def _execute_stream_with_retry(
@@ -223,7 +268,8 @@ class GrokSearchProvider(BaseSearchProvider):
         timeout = httpx.Timeout(connect=6.0, read=120.0, write=10.0, pool=None)
         if total_attempts is not None and total_attempts < 1:
             raise ValueError("total_attempts must be at least 1")
-        attempts = total_attempts if total_attempts is not None else config.retry_max_attempts + 1
+        attempts = total_attempts if total_attempts is not None else max(1, config.retry_max_attempts + 1)
+        endpoint = f"{self.api_url.rstrip('/')}/chat/completions"
 
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
             async for attempt in AsyncRetrying(
@@ -235,63 +281,9 @@ class GrokSearchProvider(BaseSearchProvider):
                 with attempt:
                     async with client.stream(
                         "POST",
-                        f"{self.api_url}/chat/completions",
+                        endpoint,
                         headers=headers,
                         json=payload,
                     ) as response:
                         response.raise_for_status()
                         return await self._parse_streaming_response(response, ctx)
-
-    async def describe_url(self, url: str, ctx=None) -> dict:
-        """让 Grok 阅读单个 URL 并返回 title + extracts"""
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": url_describe_prompt},
-                {"role": "user", "content": url},
-            ],
-            "stream": True,
-        }
-        result = await self._execute_stream_with_retry(headers, payload, ctx)
-        title, extracts = url, ""
-        for line in result.strip().splitlines():
-            if line.startswith("Title:"):
-                title = line[6:].strip() or url
-            elif line.startswith("Extracts:"):
-                extracts = line[9:].strip()
-        return {"title": title, "extracts": extracts, "url": url}
-
-    async def rank_sources(self, query: str, sources_text: str, total: int, ctx=None) -> list[int]:
-        """让 Grok 按查询相关度对信源排序，返回排序后的序号列表"""
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": rank_sources_prompt},
-                {"role": "user", "content": f"Query: {query}\n\n{sources_text}"},
-            ],
-            "stream": True,
-        }
-        result = await self._execute_stream_with_retry(headers, payload, ctx)
-        order: list[int] = []
-        seen: set[int] = set()
-        for token in result.strip().split():
-            try:
-                n = int(token)
-                if 1 <= n <= total and n not in seen:
-                    seen.add(n)
-                    order.append(n)
-            except ValueError:
-                continue
-        # 补齐遗漏的序号
-        for i in range(1, total + 1):
-            if i not in seen:
-                order.append(i)
-        return order

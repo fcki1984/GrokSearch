@@ -1,4 +1,6 @@
 import asyncio
+import json
+import logging
 
 import httpx
 import pytest
@@ -6,7 +8,18 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
 import grok_search.server as server
+from grok_search.config import config
 from grok_search.providers.grok import GrokSearchProvider
+from grok_search.sources import split_answer_and_sources
+
+
+@pytest.fixture(autouse=True)
+def _reset_runtime_caches():
+    config.reset_runtime_model()
+    server._AVAILABLE_MODELS_CACHE.clear()
+    yield
+    config.reset_runtime_model()
+    server._AVAILABLE_MODELS_CACHE.clear()
 
 
 @pytest.mark.asyncio
@@ -735,3 +748,277 @@ async def test_server_registers_exact_tool_surface():
     assert web_search_tool.inputSchema["properties"]["platform"]["default"] == ""
     assert web_search_tool.inputSchema["properties"]["model"]["default"] == ""
     assert web_search_tool.inputSchema["properties"]["extra_sources"]["default"] == 0
+
+
+@pytest.mark.asyncio
+async def test_streaming_parser_handles_null_content_and_extracts_citations_and_annotations():
+    class CitationsStreamingResponse:
+        async def aiter_lines(self):
+            for line in (
+                'data: {"choices": [{"delta": {"role": "assistant", "content": null}}]}',
+                'data: {"choices": [{"delta": {"content": "FastAPI 0.165", "annotations": [{"type": "url_citation", "url_citation": {"url": "https://fastapi.tiangolo.com/release-notes/", "title": "FastAPI Release Notes"}}]}}]}',
+                'data: {"choices": [{"delta": {"content": null}, "finish_reason": "stop"}], "citations": ["https://fastapi.tiangolo.com/release-notes/", "https://pypi.org/project/fastapi/"]}',
+                "data: [DONE]",
+            ):
+                yield line
+
+    class NullNonStreamResponse:
+        async def aiter_lines(self):
+            yield '{"choices": [{"message": {"role": "assistant", "content": null}}]}'
+
+    provider = GrokSearchProvider("https://grok.invalid/", "test-grok-key", "test-model")
+    content = await provider._parse_streaming_response(CitationsStreamingResponse())
+
+    assert content == "FastAPI 0.165"
+    assert provider.last_citations == [
+        {
+            "url": "https://fastapi.tiangolo.com/release-notes/",
+            "provider": "grok",
+            "title": "FastAPI Release Notes",
+        },
+        {
+            "url": "https://pypi.org/project/fastapi/",
+            "provider": "grok",
+        },
+    ]
+    assert await provider._parse_streaming_response(NullNonStreamResponse()) == ""
+
+
+@pytest.mark.asyncio
+async def test_grok_provider_strips_trailing_slash_and_merges_structured_citations(monkeypatch):
+    monkeypatch.setenv("GROK_API_URL", "https://grok.invalid/")
+    monkeypatch.setenv("GROK_API_KEY", "test-grok-key")
+    monkeypatch.setenv("TAVILY_ENABLED", "false")
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
+
+    seen_urls = []
+
+    class StreamResp:
+        def raise_for_status(self):
+            pass
+
+        async def aiter_lines(self):
+            yield 'data: {"choices": [{"delta": {"content": "Grok answer"}}]}'
+            yield 'data: {"choices": [{"delta": {}, "finish_reason": "stop"}], "citations": ["https://docs.python.org/3/"]}'
+            yield "data: [DONE]"
+
+    class StreamCtx:
+        async def __aenter__(self):
+            return StreamResp()
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            return False
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            return False
+
+        def stream(self, method, url, headers=None, json=None):
+            seen_urls.append(url)
+            return StreamCtx()
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+    res = await server.web_search("python docs")
+    cached = await server.get_sources(res["session_id"])
+
+    assert seen_urls == ["https://grok.invalid/chat/completions"]
+    assert res["content"] == "Grok answer"
+    assert res["content_source"] == "grok"
+    assert res["sources_count"] == 1
+    assert cached["sources"] == [{"url": "https://docs.python.org/3/", "provider": "grok"}]
+
+
+def test_sources_splitting_preserves_prose_mid_headings_and_wiki_parens():
+    prose = (
+        "FastAPI provides automatic OpenAPI docs.\n"
+        "You can read [FastAPI documentation](https://fastapi.tiangolo.com/) for dependency injection.\n"
+        "Also see [Python Wikipedia](https://en.wikipedia.org/wiki/Python_(programming_language)) for background."
+    )
+    answer, sources = split_answer_and_sources(prose)
+    assert answer == prose
+    assert sources == []
+
+    mid_doc = (
+        "## Overview\nSummary.\n\n"
+        "## References\n- [Ref](https://ref.example)\n\n"
+        "## Conclusion\nFinal thoughts stay intact."
+    )
+    answer_mid, sources_mid = split_answer_and_sources(mid_doc)
+    assert "Final thoughts stay intact." in answer_mid
+    assert sources_mid == []
+
+    trailing_heading = (
+        "Main answer body.\n\n"
+        "## Sources\n"
+        "- [Python](https://en.wikipedia.org/wiki/Python_(programming_language))\n"
+        "- [FastAPI](https://fastapi.tiangolo.com/)\n"
+    )
+    answer_h, sources_h = split_answer_and_sources(trailing_heading)
+    assert answer_h == "Main answer body."
+    assert [s["url"] for s in sources_h] == [
+        "https://en.wikipedia.org/wiki/Python_(programming_language)",
+        "https://fastapi.tiangolo.com/",
+    ]
+
+    multi_calls = (
+        "Main answer.\n"
+        'citation_card({"title": "A", "url": "https://a.example"})\n'
+        'citation_card({"title": "B", "url": "https://b.example"})'
+    )
+    answer_c, sources_c = split_answer_and_sources(multi_calls)
+    assert answer_c == "Main answer."
+    assert [s["url"] for s in sources_c] == ["https://a.example", "https://b.example"]
+
+
+@pytest.mark.asyncio
+async def test_toggle_builtin_tools_no_git_stays_in_cwd_and_validates_inputs(tmp_path, monkeypatch):
+    workdir = tmp_path / "no_git_project"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+
+    invalid_resp = json.loads(await server.toggle_builtin_tools("invalid_action"))
+    assert "error" in invalid_resp
+
+    on_resp = json.loads(await server.toggle_builtin_tools("on"))
+    assert on_resp["blocked"] is True
+    assert on_resp["file"] == str(workdir / ".claude" / "settings.json")
+    assert (workdir / ".claude" / "settings.json").exists()
+
+    (workdir / ".claude" / "settings.json").write_text("{corrupt", encoding="utf-8")
+    err_resp = json.loads(await server.toggle_builtin_tools("status"))
+    assert "error" in err_resp
+
+
+@pytest.mark.asyncio
+async def test_config_invalid_numeric_env_model_cache_and_openrouter_suffix(monkeypatch):
+    monkeypatch.setenv("GROK_RETRY_MAX_ATTEMPTS", "not-an-int")
+    monkeypatch.setenv("GROK_RETRY_MULTIPLIER", "-5")
+    assert config.retry_max_attempts == 3
+    assert config.retry_multiplier == 0.0
+
+    monkeypatch.setenv("GROK_API_URL", "https://openrouter.ai/api/v1")
+    monkeypatch.setenv("GROK_API_KEY", "test-key")
+    monkeypatch.setenv("TAVILY_ENABLED", "false")
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
+    calls = 0
+
+    async def flaky_fetch(api_url, api_key):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("transient network error")
+        return ["x-ai/grok-4:online"]
+
+    monkeypatch.setattr(server, "_fetch_available_models", flaky_fetch)
+    assert await server._get_available_models_cached("https://openrouter.ai/api/v1", "test-key") == []
+    assert await server._get_available_models_cached("https://openrouter.ai/api/v1", "test-key") == [
+        "x-ai/grok-4:online"
+    ]
+    assert calls == 2
+
+    seen_model = {}
+
+    async def capture_search(self, query, platform="", ctx=None):
+        seen_model["model"] = self.model
+        return "OpenRouter answer"
+
+    monkeypatch.setattr(GrokSearchProvider, "search", capture_search)
+    res = await server.web_search("q", model="x-ai/grok-4")
+    assert res["content_source"] == "grok"
+    assert seen_model["model"] == "x-ai/grok-4:online"
+
+
+@pytest.mark.asyncio
+async def test_firecrawl_scrape_handles_zero_retries_and_v1_list_search(monkeypatch):
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "test-firecrawl-key")
+    monkeypatch.setenv("GROK_RETRY_MAX_ATTEMPTS", "0")
+    attempts = 0
+
+    class Resp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            return False
+
+        async def post(self, url, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if url.endswith("/scrape"):
+                return Resp({"data": {"markdown": "# ok"}})
+            return Resp({"data": [{"title": "V1", "url": "https://v1.example", "description": "desc"}]})
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+    scraped = await server._call_firecrawl_scrape("https://example.invalid")
+    searched = await server._call_firecrawl_search("q", limit=2)
+
+    assert scraped == "# ok"
+    assert attempts == 2
+    assert searched == [{"title": "V1", "url": "https://v1.example", "description": "desc"}]
+
+
+@pytest.mark.asyncio
+async def test_web_fetch_reports_tavily_disabled_without_firecrawl(monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-key")
+    monkeypatch.setenv("TAVILY_ENABLED", "false")
+    monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
+
+    res = await server.web_fetch("https://example.invalid")
+    assert "Tavily 已禁用" in res
+
+
+@pytest.mark.asyncio
+async def test_web_search_fallback_emits_sanitized_warning(monkeypatch, caplog):
+    monkeypatch.setenv("GROK_API_URL", "https://grok.invalid")
+    monkeypatch.setenv("GROK_API_KEY", "sk-super-secret-key-9999")
+    monkeypatch.setenv("TAVILY_ENABLED", "true")
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-secret-key")
+    monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
+
+    async def failing_grok(self, query, platform="", ctx=None):
+        raise httpx.HTTPStatusError(
+            "secret-error-repr",
+            request=httpx.Request("POST", "https://grok.invalid/chat/completions"),
+            response=httpx.Response(401, text="secret-body-text"),
+        )
+
+    async def fake_tavily(query, max_results=6):
+        return [{"title": "Safe", "url": "https://safe.example/private", "content": "Excerpt body"}]
+
+    monkeypatch.setattr(GrokSearchProvider, "search", failing_grok)
+    monkeypatch.setattr(server, "_call_tavily_search", fake_tavily)
+
+    with caplog.at_level(logging.WARNING, logger="grok_search"):
+        res = await server.web_search("sensitive-query-xyz", extra_sources=0)
+
+    assert res["content_source"] == "tavily_search_fallback"
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    msg = warnings[0]
+    assert f"session_id={res['session_id']}" in msg
+    assert "outcome=http_auth" in msg
+    for forbidden in ("sensitive-query-xyz", "sk-super-secret-key-9999", "secret-body-text", "https://safe.example/private"):
+        assert forbidden not in msg
