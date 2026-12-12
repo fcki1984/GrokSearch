@@ -4,15 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "grok-search"
-version = "0.2.3"
-description = "MCP server for AI model search capabilities"
+version = "0.3.0"
+description = "Tavily search, sources, extraction, mapping and crawling over MCP"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "fastmcp>=3.4.7,<4.0.0",
     "httpx[socks]>=0.28.0",
     "mcp>=1.29.1,<2.0.0",
-    "tenacity>=8.0.0",
 ]
 
 [project.optional-dependencies]
@@ -26,3 +25,4 @@ where = ["src"]
 
 [project.scripts]
 grok-search = "grok_search.server:main"
+tavily-search = "grok_search.server:main"
