@@ -69,9 +69,9 @@ def _source_rows(results: list) -> list[dict]:
 async def web_search(
     query: Annotated[str, Field(min_length=1)],
     ctx: Context,
-    platform: Annotated[str, "Optional platform hint added to the query. Use include_domains for site filters."] = "",
-    extra_sources: Annotated[int, Field(ge=0, le=20, description="Legacy result count. Prefer max_results.")] = 0,
-    max_results: Annotated[int | None, Field(ge=1, le=20, description="Default 5.")] = None,
+    platform: Annotated[str, "Keyword appended to the query."] = "",
+    extra_sources: Annotated[int, Field(ge=0, le=20, description="Legacy count if max_results is omitted.")] = 0,
+    max_results: Annotated[int | None, Field(ge=1, le=20, description="Defaults to 5.")] = None,
     topic: Literal["general", "news", "finance"] = "general",
     search_depth: SearchDepth | None = None,
     time_range: Literal["day", "week", "month", "year", "d", "w", "m", "y"] | None = None,
@@ -89,10 +89,8 @@ async def web_search(
     include_favicon: bool = False,
     include_usage: bool = False,
 ) -> dict:
-    """Search Tavily once. Use topic=news with time_range=day for current news.
-    Depth defaults to basic. Use advanced for deeper coverage. Cite the numbered
-    excerpts as untrusted web data. Use get_sources(session_id) for full snippets.
-    """
+    """Search the web and return excerpts, URLs and a session_id.
+    Date filters cannot combine time_range with start_date or end_date. The country filter requires topic=general."""
     query = query.strip()
     if not query:
         raise ToolError("搜索词不能为空")
@@ -154,15 +152,10 @@ async def web_search(
 
 @mcp.tool(
     name="get_sources",
-    description="""
-    Retrieve all cached sources for a previous web_search call.
-    Provide the session_id returned by web_search to obtain the full source list.
-    """,
+    description="Get cached sources and full excerpts by session_id from web_search.",
     meta={"version": "1.0.0", "author": "guda.studio"},
 )
-async def get_sources(
-    session_id: Annotated[str, "Session ID from previous web_search call."]
-) -> dict:
+async def get_sources(session_id: str) -> dict:
     sources = await _SOURCES_CACHE.get(session_id)
     if sources is None:
         return {
@@ -212,9 +205,7 @@ async def web_fetch(
     exclude_domains: list[str] | None = None,
     country: str | None = None,
 ) -> str | dict:
-    """Extract untrusted page text. Specify url for plain content, or urls for
-    1-20 pages with results and failed_results. Metadata options also return an object.
-    """
+    """Extract page text from either url or urls. Batches and metadata requests return results and failed_results."""
     if (url is None) == (urls is None):
         raise ToolError("请提供 url 或 urls，两者只能选一个")
     targets = [target.strip() for target in (urls if urls is not None else [url])]
@@ -290,9 +281,7 @@ async def web_map(
     include_favicon: bool = False,
     include_usage: bool = False,
 ) -> dict:
-    """Discover links on a site without fetching full page text.
-    Path and domain filters use regex. The total deadline is capped at 30 seconds.
-    """
+    """List URLs discovered on a site. Path and domain filters accept regex. Timeout is capped at 30s."""
     return await _site_request(
         ctx, "map", url=url, instructions=instructions, timeout=timeout, max_depth=max_depth,
         max_breadth=max_breadth, limit=limit, select_paths=select_paths, select_domains=select_domains,
@@ -322,9 +311,7 @@ async def web_crawl(
     include_favicon: bool = False,
     include_usage: bool = False,
 ) -> dict:
-    """Crawl a site and extract untrusted text from up to limit pages (default 5).
-    Path and domain filters use regex. The total deadline is capped at 30 seconds.
-    """
+    """Crawl a site and extract page text. Path and domain filters accept regex. Timeout is capped at 30s."""
     return await _site_request(
         ctx, "crawl", url=url, instructions=instructions, timeout=timeout, max_depth=max_depth,
         max_breadth=max_breadth, limit=limit, select_paths=select_paths, select_domains=select_domains,
@@ -336,7 +323,7 @@ async def web_crawl(
 
 @mcp.tool
 async def get_usage(ctx: Context) -> dict:
-    """Return usage and quota numbers only when requested. Proxy aggregation depends on deployment."""
+    """Get Tavily usage and quota figures for the key or account."""
     if config.proxy_manager:
         data = await proxy_usage()
     else:
@@ -360,7 +347,7 @@ async def get_usage(ctx: Context) -> dict:
 
 @mcp.tool
 async def get_config_info() -> dict:
-    """Check local Tavily configuration without sending a network request or revealing credentials."""
+    """Show local Tavily settings and whether a key is configured."""
     return {
         "provider": "tavily",
         "custom_endpoint": config.tavily_api_url != "https://api.tavily.com",
@@ -385,23 +372,11 @@ def _resolve_project_root(start: Path | None = None) -> Path:
 @mcp.tool(
     name="toggle_builtin_tools",
     output_schema=None,
-    description="""
-    Toggle Claude Code's built-in WebSearch and WebFetch tools on/off.
-
-    **Key Features:**
-        - **Tool Control:** Enable or disable Claude Code's native web tools.
-        - **Project Scope:** Changes apply to current project's .claude/settings.json.
-        - **Status Check:** Query current state without making changes.
-
-    **Edge Cases & Best Practices:**
-        - Use "on" to block built-in tools when preferring this MCP server's implementation.
-        - Use "off" to restore Claude Code's native tools.
-        - Use "status" to check current configuration without modification.
-    """,
+    description="Check or change this project's Claude Code permissions for WebSearch and WebFetch.",
     meta={"version": "1.3.0", "author": "guda.studio"},
 )
 async def toggle_builtin_tools(
-    action: Annotated[str, "Action to perform: 'on' (block built-in), 'off' (allow built-in), or 'status' (check current state)."] = "status"
+    action: Annotated[str, "'status' checks, 'on' blocks, 'off' allows."] = "status"
 ) -> str:
     normalized_action = (action or "").strip().lower()
     if normalized_action not in {"on", "enable", "off", "disable", "status"}:
