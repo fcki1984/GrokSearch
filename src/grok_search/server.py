@@ -4,7 +4,6 @@ import signal
 import sys
 import threading
 import time
-from datetime import date
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -17,6 +16,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from grok_search.config import config
+from grok_search.publication import PublicationWindow, published_at
 from grok_search.providers.tavily import DEADLINE, failure_reason, lifespan, proxy_usage, request
 from grok_search.sources import SourcesCache, merge_sources, new_session_id
 
@@ -46,8 +46,10 @@ def _valid_url(value: str) -> bool:
         return False
 
 
-def _source_rows(results: list) -> list[dict]:
+def _source_rows(results: list, window: PublicationWindow, limit: int) -> tuple[list[dict], dict, dict]:
     rows = []
+    raw_content = {}
+    counts = {"candidates": len(results), "missing_timestamp": 0, "outside_window": 0}
     for item in results:
         if not isinstance(item, dict):
             continue
@@ -56,13 +58,31 @@ def _source_rows(results: list) -> list[dict]:
         if not _valid_url(url) or not (title or excerpt or _text(item.get("raw_content"))):
             continue
         row = {"url": url, "provider": "tavily", "title": title, "description": excerpt}
-        for field in ("published_date", "favicon"):
-            if value := _text(item.get(field)):
-                row[field] = value
+        original = _text(item.get("published_date"))
+        stamp = published_at(original)
+        if window.precise:
+            if stamp is None:
+                counts["missing_timestamp"] += 1
+                continue
+            if not window.contains(stamp):
+                counts["outside_window"] += 1
+                continue
+        if stamp:
+            row["published_date"] = stamp.isoformat()
+            row["published_date_raw"] = original
+        elif original:
+            row["published_date"] = original
+        if favicon := _text(item.get("favicon")):
+            row["favicon"] = favicon
+        if _text(item.get("raw_content")):
+            raw_content.setdefault(url, item["raw_content"])
         if isinstance(item.get("score"), (float, int)):
             row["score"] = item["score"]
         rows.append(row)
-    return merge_sources(rows)
+    if results and not rows and not (counts["missing_timestamp"] or counts["outside_window"]):
+        raise ToolError("Tavily search 返回了结果，但没有可用的网页来源")
+    sources = merge_sources(rows)[:limit]
+    return sources, {s["url"]: raw_content[s["url"]] for s in sources if s["url"] in raw_content}, counts
 
 
 @mcp.tool
@@ -72,11 +92,11 @@ async def web_search(
     platform: Annotated[str, "Keyword appended to the query."] = "",
     extra_sources: Annotated[int, Field(ge=0, le=20, description="Legacy count if max_results is omitted.")] = 0,
     max_results: Annotated[int | None, Field(ge=1, le=20, description="Defaults to 5.")] = None,
-    topic: Literal["general", "news", "finance"] = "general",
+    topic: Literal["general", "news", "finance"] | None = None,
     search_depth: SearchDepth | None = None,
     time_range: Literal["day", "week", "month", "year", "d", "w", "m", "y"] | None = None,
-    start_date: date | None = None,
-    end_date: date | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
     include_domains: Annotated[list[str] | None, Field(max_length=300)] = None,
     exclude_domains: Annotated[list[str] | None, Field(max_length=150)] = None,
     country: str | None = None,
@@ -90,24 +110,28 @@ async def web_search(
     include_usage: bool = False,
 ) -> dict:
     """Search the web and return excerpts, URLs and a session_id.
-    Date filters cannot combine time_range with start_date or end_date. The country filter requires topic=general."""
+    Use time_range or start_date/end_date (YYYY-MM-DD or ISO timestamp with offset).
+    Timestamps filter publication time, default to news and exclude answer/images. Country requires general."""
     query = query.strip()
     if not query:
         raise ToolError("搜索词不能为空")
-    if time_range and (start_date or end_date):
+    if time_range and (start_date is not None or end_date is not None):
         raise ToolError("请选择 time_range 或具体日期范围")
-    if start_date and end_date and start_date > end_date:
-        raise ToolError("start_date 不能晚于 end_date")
+    window = PublicationWindow.parse(start_date, end_date)
+    if window.precise and (include_answer or include_images or include_image_descriptions):
+        raise ToolError("按发布时间筛选时无法核实整批答案和图片的时间，请关闭答案和图片选项")
+    topic = topic or ("news" if window.precise else "general")
     if country and topic != "general":
         raise ToolError("country 仅适用于 topic=general")
+    limit = max_results if max_results is not None else (extra_sources or 5)
     body = {
         "query": f"{query} {platform.strip()}".strip(),
-        "max_results": max_results if max_results is not None else (extra_sources or 5),
+        "max_results": 20 if window.precise else limit,
         "topic": topic,
         "search_depth": search_depth or (None if auto_parameters else "basic"),
         "time_range": time_range,
-        "start_date": start_date.isoformat() if start_date else None,
-        "end_date": end_date.isoformat() if end_date else None,
+        "start_date": window.start_date,
+        "end_date": window.end_date,
         "include_domains": include_domains,
         "exclude_domains": exclude_domains,
         "country": country,
@@ -121,9 +145,7 @@ async def web_search(
         "include_usage": include_usage,
     }
     data = await request(ctx.lifespan_context["http"], "search", body)
-    sources = _source_rows(data["results"])
-    if data["results"] and not sources:
-        raise ToolError("Tavily search 返回了结果，但没有可用的网页来源")
+    sources, raw_content, counts = _source_rows(data["results"], window, limit)
     session_id = new_session_id()
     await _SOURCES_CACHE.set(session_id, sources)
     sections = []
@@ -139,11 +161,12 @@ async def web_search(
         "sources_count": len(sources),
         "content_source": "tavily",
     }
+    if window.precise:
+        result["time_filter"] = counts
+        if not sources:
+            result["content"] = "No candidate had a verified publication time in this window."
     if include_raw_content:
-        result["raw_content"] = {
-            r["url"]: r["raw_content"] for r in data["results"]
-            if isinstance(r, dict) and _valid_url(_text(r.get("url"))) and _text(r.get("raw_content"))
-        }
+        result["raw_content"] = raw_content
     for field in ("answer", "images", "usage"):
         if body["include_" + field] and data.get(field) is not None:
             result[field] = data[field]

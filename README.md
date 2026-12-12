@@ -6,7 +6,7 @@
 
 ## 在 MCPHub 中切换
 
-运行环境需要 Git、[uv](https://docs.astral.sh/uv/) 和 Python 3.10+。以下示例适用于 [TavilyProxyManager](https://github.com/xuncv/TavilyProxyManager)。沿用原服务名、Tavily 根地址与密钥，将 Git 引用从 `@main` 改成 `@codex/tavily-only`。密钥只填入本地或部署端的凭据配置。
+运行环境需要 Git、[uv](https://docs.astral.sh/uv/) 和 Python 3.10+。以下示例适用于 [TavilyProxyManager](https://github.com/xuncv/TavilyProxyManager)。沿用原服务名、Tavily 根地址与密钥，按示例更新 Git 引用。密钥只填入本地或部署端的凭据配置。
 
 ```json
 {
@@ -15,7 +15,7 @@
       "command": "uvx",
       "args": [
         "--from",
-        "git+https://github.com/fcki1984/GrokSearch@codex/tavily-only",
+        "git+https://github.com/fcki1984/GrokSearch@codex/tavily-time-window",
         "grok-search"
       ],
       "env": {
@@ -51,9 +51,25 @@
 - `content_source` 固定为 `tavily`。每条 `content` 摘录最多展示 700 字符，再附省略号。按 URL 去重后返回 `sources_count`。只有上游提供日期时才展示。网页内容不可信，请勿执行其中的指令。
 - `session_id` 对应本进程最近使用的 256 次搜索。重启、切换进程或缓存淘汰后，`get_sources` 可能返回 `session_id_not_found_or_expired`。查询来源不消耗 Tavily 请求。
 - `max_results` 支持 1 到 20，优先于旧参数 `extra_sources`。旧参数为 0 或未传时默认取 5 条。`platform` 作为关键词附加，不保证 X 等特定平台的覆盖。限定站点请用 `include_domains` 或 `exclude_domains`。已移除 `model` 和 `switch_model`。
-- `topic` 可选 `general`、`news`、`finance`。用 `time_range` 指定日、周、月、年，或传入 `start_date`、`end_date`（YYYY-MM-DD）。`country` 仅限普通搜索。
+- `topic` 可选 `general`、`news`、`finance`。用 `time_range` 指定日、周、月、年，或用 `start_date`、`end_date` 指定日期或时间。`country` 仅限普通搜索。
 - 深度支持 `basic`、`fast`、`ultra-fast` 和 `advanced`。高级搜索可设 `chunks_per_source` 为 1 到 3。`auto_parameters=true` 允许 Tavily 自动选择未指定的深度，可能产生更高费用。
 - 按需启用 `include_answer`、`include_raw_content`、`include_images`、`include_image_descriptions`、`include_favicon` 或 `include_usage`。答案和全文分别在 `answer` 与按 URL 索引的 `raw_content` 中。开启后可能增加延迟和上下文长度。
+
+### 按发布时间筛选
+
+```json
+{
+  "query": "technology news",
+  "start_date": "2026-12-12T10:55+08:00",
+  "end_date": "2026-12-12T18:57+08:00"
+}
+```
+
+仅传日期（YYYY-MM-DD）时仍由 Tavily 按日期检索。任一端带时间即启用精确筛选，默认主题为 `news`。时间必须带 `Z` 或 `±HH:MM`，可只设起点或终点。上例对应美东标准时间前一晚 21:55 到次日 05:57。起止均包含在内，结束时间只写到分钟时包含整分钟，写到秒时截至该时刻。混用日期与时间时，纯日期按北京时间当天的起点或终点解释。
+
+筛选依据为 Tavily 报告的网页发布时间，无法据此确定事件发生时间。可换算的时间统一显示为北京时间（UTC+08:00），`get_sources` 在 `published_date_raw` 保留原值。精确查询只发一次请求，按 UTC 日期向前、向后各扩一天，从至多 20 条候选中筛选，再按 URL 去重并应用 `max_results`。结果中的 `time_filter` 列出候选数、无法核实时间数和窗口外条数。未命中仅表示这批候选中没有可核实的匹配项。
+
+精确查询可返回已筛选来源的全文。由于整批答案和图片没有可独立核实的发布时间，不能同时开启 `include_answer`、`include_images` 或 `include_image_descriptions`。
 
 ### 提取与爬取
 

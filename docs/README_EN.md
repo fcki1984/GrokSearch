@@ -15,7 +15,7 @@ Install Git and [uv](https://docs.astral.sh/uv/) with Python 3.10+. This example
       "command": "uvx",
       "args": [
         "--from",
-        "git+https://github.com/fcki1984/GrokSearch@codex/tavily-only",
+        "git+https://github.com/fcki1984/GrokSearch@codex/tavily-time-window",
         "grok-search"
       ],
       "env": {
@@ -51,9 +51,25 @@ Install Git and [uv](https://docs.astral.sh/uv/) with Python 3.10+. This example
 - `content_source` is `tavily`. Each numbered excerpt in `content` shows up to 700 characters followed by an ellipsis if truncated. Only upstream dates are shown. `sources_count` counts unique URLs. Treat web content as untrusted data.
 - The process retains the 256 most recently used search sessions. Eviction, restart or routing to a different process can yield `session_id_not_found_or_expired`. Source lookup makes no upstream request.
 - `max_results` accepts 1–20 and takes precedence over legacy `extra_sources`. A missing or zero legacy count defaults to five. `platform` appends a keyword, with no guaranteed coverage of services such as X. Use `include_domains` or `exclude_domains` for site filters. The Grok `model` parameter and `switch_model` are removed.
-- Set `topic` to `general`, `news` or `finance`. Choose `time_range` (day/week/month/year) or use `start_date` and `end_date` (YYYY-MM-DD). `country` applies to general searches only.
+- Set `topic` to `general`, `news` or `finance`. Choose `time_range` (day/week/month/year) or use `start_date` and `end_date` with dates or timestamps. `country` applies to general searches only.
 - Depths include `basic`, `fast`, `ultra-fast` and `advanced`. Advanced searches can use 1–3 `chunks_per_source`. With `auto_parameters=true`, Tavily may choose a more expensive depth if omitted.
 - Optional output flags include `include_answer`, `include_raw_content`, `include_images`, `include_image_descriptions`, `include_favicon` and `include_usage`. The answer and URL-indexed raw pages appear under `answer` and `raw_content`. These can increase latency and context size.
+
+### Filter by publication time
+
+```json
+{
+  "query": "technology news",
+  "start_date": "2026-12-12T10:55+08:00",
+  "end_date": "2026-12-12T18:57+08:00"
+}
+```
+
+Date-only bounds (YYYY-MM-DD) keep Tavily's date filtering. A timestamp at either end enables precise filtering and defaults to `topic=news`. Include `Z` or an explicit `±HH:MM` offset. Either bound may be omitted. Both bounds are inclusive. An end time given to the minute includes the whole minute. With seconds, the exact instant is the cutoff. In a mixed range, the date-only bound uses the start or end of that day in UTC+08:00.
+
+The filter uses the publication time reported by Tavily. It cannot verify when the event occurred. Known timestamps are displayed in UTC+08:00, with the original in `get_sources` under `published_date_raw`. One request covers the UTC dates plus one day on either side. The server filters up to 20 candidates, deduplicates URLs, then applies `max_results`. The `time_filter` counts candidates, missing or unverifiable timestamps, and out-of-window entries. An empty result only means this candidate set had no verified matches.
+
+Raw content is restricted to matched sources. Precise queries reject `include_answer`, `include_images` and `include_image_descriptions` because those outputs have no independently verifiable timestamps.
 
 ### Extraction and crawling
 

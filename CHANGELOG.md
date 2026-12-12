@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1 - 2026-12-12
+
+- Accept offset-aware timestamps in `web_search` date bounds. Filter publication times before deduplication, source caching and raw content output. Report missing and out-of-window timestamps.
+- Display known publication times in UTC+08:00 and preserve the original in `get_sources`. Date-only queries keep the existing upstream filters.
+
 ## 0.3.0 - 2026-12-12 (Tavily-only branch)
 
 - Simplify MCP tool descriptions to cover purpose, parameter constraints and return values.

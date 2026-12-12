@@ -58,7 +58,11 @@ def merge_sources(*source_lists: list[dict]) -> list[dict]:
                 by_url[cleaned_url] = entry
                 merged.append(entry)
             else:
-                for field in ("title", "description", "published_date", "favicon"):
+                if not existing.get("published_date") and item.get("published_date"):
+                    existing["published_date"] = item["published_date"]
+                    if "published_date_raw" in item:
+                        existing["published_date_raw"] = item["published_date_raw"]
+                for field in ("title", "description", "favicon"):
                     if not existing.get(field) and item.get(field):
                         existing[field] = item[field]
     return merged

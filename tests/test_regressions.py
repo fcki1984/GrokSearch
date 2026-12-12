@@ -129,6 +129,95 @@ async def test_options_and_proxy_bypass(client, upstream, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("start,end", [
+    ("2026-12-12T10:55+08:00", "2026-12-12T18:57+08:00"),
+    ("2026-12-11T21:55-05:00", "2026-12-12T05:57-05:00"),
+    ("2026-12-12T02:55Z", "2026-12-12T10:57Z"),
+])
+async def test_publication_window_includes_boundary_minutes_and_filters_content(client, upstream, start, end):
+    calls, replies = upstream
+    valid_time = "Sat, 12 Dec 2026 02:55:43 GMT"
+    replies.append({"results": [
+        {"url": A, "title": "earlier", "published_date": "2026-12-12T02:54:59Z", "raw_content": "old"},
+        {"url": A, "title": "news", "published_date": valid_time, "raw_content": "new"},
+        {"url": B, "title": "last", "published_date": "2026-12-12T05:57:59.999-05:00"},
+        {"url": "https://late.example", "title": "later", "published_date": "2026-12-12T10:58:00Z"},
+        {"url": "https://unknown.example", "title": "no time", "raw_content": "unknown"},
+    ], "answer": "unfiltered", "images": ["unfiltered"]})
+    result = await call(client, "web_search", query="sample", start_date=start, end_date=end,
+                        max_results=2, include_raw_content=True)
+    assert len(calls) == 1
+    body = calls[0][2]
+    assert body["topic"] == "news" and body["max_results"] == 20
+    assert (body["start_date"], body["end_date"]) == ("2026-12-11", "2026-12-13")
+    assert result["sources_count"] == 2 and result["raw_content"] == {A: "new"}
+    assert result["time_filter"] == {"candidates": 5, "missing_timestamp": 1, "outside_window": 2}
+    assert "answer" not in result and "images" not in result
+    saved = await call(client, "get_sources", session_id=result["session_id"])
+    assert [s["url"] for s in saved["sources"]] == [A, B]
+    assert saved["sources"][0]["published_date_raw"] == valid_time
+    assert saved["sources"][0]["published_date"] == "2026-12-12T10:55:43+08:00"
+    assert saved["sources"][1]["published_date"] == "2026-12-12T18:57:59.999000+08:00"
+    assert all(s["published_date"] in result["content"] for s in saved["sources"])
+
+
+@pytest.mark.asyncio
+async def test_unverified_times_do_not_become_matches(client, upstream):
+    upstream[1].append({"results": [
+        {"url": A, "title": "test", "published_date": dt}
+        for dt in [None, "2026-12-12", "2026-12-12T03:01:00", "bad date", "12 Dec 2026 03:01:00 -0000",
+                   "12 Dec 2026 03:01:00 CST", "12 Dec 2026 18:01:00 +0867"]
+    ]})
+    result = await call(client, "web_search", query="sample", start_date="2026-12-12T02:00:00Z")
+    assert result["sources_count"] == 0 and result["time_filter"]["missing_timestamp"] == 7
+    assert "verified publication time" in result["content"]
+    assert (await call(client, "get_sources", session_id=result["session_id"]))["sources"] == []
+
+
+@pytest.mark.asyncio
+async def test_exact_seconds_mixed_bounds_and_limit_after_filtering(client, upstream):
+    calls, replies = upstream
+    replies.append({"results": [
+        {"url": A, "title": "excluded", "published_date": "2026-12-11T15:59:59Z"},
+        {"url": A, "title": "late", "published_date": "2026-12-11T16:01:01Z"},
+        {"url": B, "title": "included", "published_date": "2026-12-11T16:01:00Z"},
+        {"url": A, "title": "over limit", "published_date": "2026-12-11T16:00:00Z", "raw_content": "extra"},
+    ]})
+    result = await call(client, "web_search", query="sample", start_date="2026-12-12", topic="general",
+                        end_date="2026-12-12T00:01:00+08:00", max_results=1, include_raw_content=True)
+    assert calls[0][2]["topic"] == "general"
+    assert result["time_filter"]["outside_window"] == 2
+    assert result["sources_count"] == 1 and B in result["content"] and A not in result["content"]
+    assert not result["raw_content"]
+
+
+@pytest.mark.asyncio
+async def test_standard_search_preserves_dates_and_converts_known_offsets(client, upstream):
+    calls, replies = upstream
+    replies.append({"results": [
+        {"url": A, "title": "one", "published_date": "Fri, 10 Jul 2026 21:00:00 -0400"},
+        {"url": B, "title": "two", "published_date": "2026-07-10"},
+    ]})
+    result = await call(client, "web_search", query="sample", start_date="2026-07-10")
+    assert calls[0][2]["topic"] == "general" and calls[0][2]["start_date"] == "2026-07-10"
+    assert "time_filter" not in result
+    assert "2026-07-11T09:00:00+08:00" in result["content"]
+    assert "two (2026-07-10)" in result["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [
+    {"start_date": "2026-12-12T10:55"}, {"start_date": "2026-02-29"},
+    {"start_date": "2026-12-12T10:55+08:90"}, {"end_date": "2026-12-12T02:54Z"},
+    {"time_range": "day"}, {"include_images": True}, {"include_answer": "advanced"},
+    {"include_image_descriptions": True},
+])
+async def test_bad_publication_window_never_calls_tavily(client, upstream, options):
+    await error(client, "web_search", **{"query": "test", "start_date": "2026-12-12T10:55+08:00", **options})
+    assert not upstream[0]
+
+
+@pytest.mark.asyncio
 async def test_explicit_zero_is_rejected_before_upstream(client, upstream):
     await error(client, "web_search", query="sample", max_results=0, include_answer=True)
     assert not upstream[0]
