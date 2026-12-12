@@ -1,5 +1,7 @@
 # Grok 与 Tavily 搜索分配设计
 
+> 历史设计，仅适用于 [Grok + Tavily 存档](https://github.com/fcki1984/GrokSearch/tree/codex/archive-grok-tavily-0.2.3)。当前纯 Tavily 版本见 [README](../README.md)。
+
 ## 文档状态
 
 | 项目 | 值 |

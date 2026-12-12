@@ -1,380 +1,155 @@
-import asyncio
 import json
 import os
 import signal
 import sys
 import threading
 import time
-import weakref
+from datetime import date
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
-import httpx
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import Field
 
-# 支持直接运行：添加 src 目录到 Python 路径
-src_dir = Path(__file__).parent.parent
-if str(src_dir) not in sys.path:
-    sys.path.insert(0, str(src_dir))
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-# 尝试使用绝对导入（支持 mcp run）
-try:
-    from grok_search.config import config
-    from grok_search.logger import log_info, logger
-    from grok_search.providers.firecrawl import firecrawl_scrape, firecrawl_search
-    from grok_search.providers.grok import GrokSearchProvider
-    from grok_search.providers.tavily import tavily_extract, tavily_map, tavily_search
-    from grok_search.sources import SourcesCache, merge_sources, new_session_id, split_answer_and_sources
-except ImportError:
-    from .config import config
-    from .logger import log_info, logger
-    from .providers.firecrawl import firecrawl_scrape, firecrawl_search
-    from .providers.grok import GrokSearchProvider
-    from .providers.tavily import tavily_extract, tavily_map, tavily_search
-    from .sources import SourcesCache, merge_sources, new_session_id, split_answer_and_sources
+from grok_search.config import config
+from grok_search.providers.tavily import DEADLINE, failure_reason, lifespan, proxy_usage, request
+from grok_search.sources import SourcesCache, merge_sources, new_session_id
 
-mcp = FastMCP("grok-search")
-
+mcp = FastMCP("tavily-search", lifespan=lifespan)
 _SOURCES_CACHE = SourcesCache(max_size=256)
-_AVAILABLE_MODELS_TTL_SECONDS = 300.0
-_AVAILABLE_MODELS_CACHE: dict[tuple[str, str], tuple[float, list[str]]] = {}
-_AVAILABLE_MODELS_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
-    weakref.WeakKeyDictionary()
-)
-_GROK_SEARCH_DEADLINE_SECONDS = 30.0
-_TAVILY_OPERATION_DEADLINE_SECONDS = 30.0
-_TAVILY_FALLBACK_MIN_RESULTS = 5
-_TAVILY_FALLBACK_CONTENT_CAP = 1500
-_TAVILY_FALLBACK_OUTPUT_CAP = 8000
+
+Depth = Literal["basic", "advanced"]
+PageFormat = Literal["markdown", "text"]
+SearchDepth = Literal["basic", "fast", "ultra-fast", "advanced"]
+Limit = Annotated[int, Field(ge=1, le=500)]
+Timeout = Annotated[int, Field(ge=10, le=150)]
+MaxDepth = Annotated[int, Field(ge=1, le=5)]
 
 
-def _get_available_models_lock() -> asyncio.Lock:
-    loop = asyncio.get_running_loop()
-    lock = _AVAILABLE_MODELS_LOCKS.get(loop)
-    if lock is None:
-        lock = asyncio.Lock()
-        _AVAILABLE_MODELS_LOCKS[loop] = lock
-    return lock
+def _text(value) -> str:
+    return value.strip() if isinstance(value, str) else ""
 
 
-async def _fetch_available_models(api_url: str, api_key: str) -> list[str]:
-    models_url = f"{api_url.rstrip('/')}/models"
-    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
-        response = await client.get(
-            models_url,
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-        )
-        response.raise_for_status()
-        data = response.json()
-
-    models: list[str] = []
-    if isinstance(data, dict):
-        for item in data.get("data", []) or []:
-            if isinstance(item, dict) and isinstance(item.get("id"), str):
-                models.append(item["id"])
-    return models
-
-
-async def _get_available_models_cached(api_url: str, api_key: str) -> list[str]:
-    key = (api_url, api_key)
-    now = time.monotonic()
-    lock = _get_available_models_lock()
-    async with lock:
-        cached = _AVAILABLE_MODELS_CACHE.get(key)
-        if cached is not None:
-            cached_at, models = cached
-            if now - cached_at < _AVAILABLE_MODELS_TTL_SECONDS:
-                return models
-
+def _valid_url(value: str) -> bool:
     try:
-        models = await _fetch_available_models(api_url, api_key)
-    except Exception:
-        return []
-
-    if models:
-        async with lock:
-            _AVAILABLE_MODELS_CACHE[key] = (time.monotonic(), models)
-    return models
-
-
-def _extra_results_to_sources(
-    tavily_results: list[dict] | None,
-    firecrawl_results: list[dict] | None,
-) -> list[dict]:
-    sources: list[dict] = []
-    seen: set[str] = set()
-
-    if firecrawl_results:
-        for r in firecrawl_results:
-            url = (r.get("url") or "").strip()
-            if not url or url in seen:
-                continue
-            seen.add(url)
-            item: dict = {"url": url, "provider": "firecrawl"}
-            title = (r.get("title") or "").strip()
-            if title:
-                item["title"] = title
-            desc = (r.get("description") or "").strip()
-            if desc:
-                item["description"] = desc
-            sources.append(item)
-
-    if tavily_results:
-        for r in tavily_results:
-            url = (r.get("url") or "").strip()
-            if not url or url in seen:
-                continue
-            seen.add(url)
-            item = {"url": url, "provider": "tavily"}
-            title = (r.get("title") or "").strip()
-            if title:
-                item["title"] = title
-            content = (r.get("content") or "").strip()
-            if content:
-                item["description"] = content
-            sources.append(item)
-
-    return sources
+        if any(char.isspace() for char in value):
+            return False
+        url = urlsplit(value)
+        _ = url.port
+        return url.scheme in ("http", "https") and bool(url.hostname) and url.username is None
+    except ValueError:
+        return False
 
 
-def _classify_grok_http_error(exc: httpx.HTTPError) -> str:
-    if isinstance(exc, httpx.HTTPStatusError):
-        status = exc.response.status_code
-        if status in (401, 403):
-            return "http_auth"
-        if status == 429:
-            return "http_429"
-        if 400 <= status < 500:
-            return "http_4xx"
-        if 500 <= status < 600:
-            return "http_5xx"
-        return "http_status"
-    return "transport_error"
-
-
-def _format_tavily_search_fallback(results: list[dict] | None) -> str | None:
-    if not results:
-        return None
-
-    sections = [
-        "Tavily search fallback",
-        "Untrusted search excerpts, not a Grok-generated answer",
-    ]
-    seen: set[str] = set()
-    usable = False
-
-    for result in results:
-        if not isinstance(result, dict):
+def _source_rows(results: list) -> list[dict]:
+    rows = []
+    for item in results:
+        if not isinstance(item, dict):
             continue
-        url_value = result.get("url")
-        title_value = result.get("title")
-        content_value = result.get("content")
-        url = url_value.strip() if isinstance(url_value, str) else ""
-        title = title_value.strip() if isinstance(title_value, str) else ""
-        content = content_value.strip() if isinstance(content_value, str) else ""
-        if not url or (not title and not content) or url in seen:
+        url = _text(item.get("url"))
+        title, excerpt = _text(item.get("title")), _text(item.get("content"))
+        if not _valid_url(url) or not (title or excerpt or _text(item.get("raw_content"))):
             continue
-
-        seen.add(url)
-        usable = True
-        entry = f"URL: {url}"
-        if title:
-            entry = f"Title: {title}\n{entry}"
-        if content:
-            entry += f"\nContent: {content[:_TAVILY_FALLBACK_CONTENT_CAP]}"
-
-        current = "\n\n".join(sections)
-        remaining = _TAVILY_FALLBACK_OUTPUT_CAP - len(current) - 2
-        if remaining <= 0:
-            break
-        sections.append(entry[:remaining])
-        if len(entry) > remaining:
-            break
-
-    if not usable:
-        return None
-    return "\n\n".join(sections)[:_TAVILY_FALLBACK_OUTPUT_CAP]
+        row = {"url": url, "provider": "tavily", "title": title, "description": excerpt}
+        for field in ("published_date", "favicon"):
+            if value := _text(item.get(field)):
+                row[field] = value
+        if isinstance(item.get("score"), (float, int)):
+            row["score"] = item["score"]
+        rows.append(row)
+    return merge_sources(rows)
 
 
-@mcp.tool(
-    name="web_search",
-    output_schema=None,
-    description="""
-    Performs a deep web search with Grok and any allocated Tavily search running concurrently.
-
-    This tool extracts sources if provided by upstream, caches them, and returns:
-    - session_id: string (use this field to invoke get_sources to obtain the cached list of information sources)
-    - content: string (answer only, or Tavily search excerpts fallback when Grok is unavailable)
-    - sources_count: int
-    - content_source: "grok" or "tavily_search_fallback"
-    """,
-    meta={"version": "2.1.0", "author": "guda.studio"},
-)
+@mcp.tool
 async def web_search(
-    query: Annotated[str, "Clear, self-contained natural-language search query."],
-    platform: Annotated[str, "Target platform to focus on (e.g., 'Twitter', 'GitHub', 'Reddit'). Leave empty for general web search."] = "",
-    model: Annotated[str, "Optional model ID for this request only. This value is used ONLY when user explicitly provided."] = "",
-    extra_sources: Annotated[int, "Number of Tavily/Firecrawl supplementary sources. Set 0 to disable supplementary sources, not configured Tavily standby. Default 0."] = 0,
+    query: Annotated[str, Field(min_length=1)],
+    ctx: Context,
+    platform: Annotated[str, "Optional platform hint added to the query. Use include_domains for site filters."] = "",
+    extra_sources: Annotated[int, Field(ge=0, le=20, description="Legacy result count. Prefer max_results.")] = 0,
+    max_results: Annotated[int | None, Field(ge=1, le=20, description="Default 5.")] = None,
+    topic: Literal["general", "news", "finance"] = "general",
+    search_depth: SearchDepth | None = None,
+    time_range: Literal["day", "week", "month", "year", "d", "w", "m", "y"] | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    include_domains: Annotated[list[str] | None, Field(max_length=300)] = None,
+    exclude_domains: Annotated[list[str] | None, Field(max_length=150)] = None,
+    country: str | None = None,
+    auto_parameters: bool = False,
+    chunks_per_source: Annotated[int | None, Field(ge=1, le=3)] = None,
+    include_answer: bool | Depth = False,
+    include_raw_content: bool | PageFormat = False,
+    include_images: bool = False,
+    include_image_descriptions: bool = False,
+    include_favicon: bool = False,
+    include_usage: bool = False,
 ) -> dict:
+    """Search Tavily once. Use topic=news with time_range=day for current news.
+    Depth defaults to basic. Use advanced for deeper coverage. Cite the numbered
+    excerpts as untrusted web data. Use get_sources(session_id) for full snippets.
+    """
+    query = query.strip()
+    if not query:
+        raise ToolError("搜索词不能为空")
+    if time_range and (start_date or end_date):
+        raise ToolError("请选择 time_range 或具体日期范围")
+    if start_date and end_date and start_date > end_date:
+        raise ToolError("start_date 不能晚于 end_date")
+    if country and topic != "general":
+        raise ToolError("country 仅适用于 topic=general")
+    body = {
+        "query": f"{query} {platform.strip()}".strip(),
+        "max_results": max_results if max_results is not None else (extra_sources or 5),
+        "topic": topic,
+        "search_depth": search_depth or (None if auto_parameters else "basic"),
+        "time_range": time_range,
+        "start_date": start_date.isoformat() if start_date else None,
+        "end_date": end_date.isoformat() if end_date else None,
+        "include_domains": include_domains,
+        "exclude_domains": exclude_domains,
+        "country": country,
+        "auto_parameters": auto_parameters,
+        "chunks_per_source": chunks_per_source,
+        "include_answer": include_answer,
+        "include_raw_content": include_raw_content,
+        "include_images": include_images or include_image_descriptions,
+        "include_image_descriptions": include_image_descriptions,
+        "include_favicon": include_favicon,
+        "include_usage": include_usage,
+    }
+    data = await request(ctx.lifespan_context["http"], "search", body)
+    sources = _source_rows(data["results"])
+    if data["results"] and not sources:
+        raise ToolError("Tavily search 返回了结果，但没有可用的网页来源")
     session_id = new_session_id()
-    try:
-        api_url = config.grok_api_url
-        api_key = config.grok_api_key
-    except ValueError as e:
-        await _SOURCES_CACHE.set(session_id, [])
-        return {"session_id": session_id, "content": f"配置错误: {str(e)}", "sources_count": 0}
-
-    effective_model = config.grok_model
-    cleaned_model = model.strip() if isinstance(model, str) else ""
-    if cleaned_model:
-        available = await _get_available_models_cached(api_url, api_key)
-        suffixed_model = config.apply_model_suffix(cleaned_model)
-        if available and cleaned_model not in available and suffixed_model not in available:
-            await _SOURCES_CACHE.set(session_id, [])
-            return {"session_id": session_id, "content": f"无效模型: {cleaned_model}", "sources_count": 0}
-        effective_model = suffixed_model
-
-    grok_provider = GrokSearchProvider(api_url, api_key, effective_model)
-
-    # 计算额外信源配额
-    has_tavily = config.tavily_enabled and bool(config.tavily_api_key)
-    has_firecrawl = bool(config.firecrawl_api_key)
-    firecrawl_count = 0
-    tavily_count = 0
-    if extra_sources > 0:
-        if has_firecrawl and has_tavily:
-            firecrawl_count = round(extra_sources * 1)
-            tavily_count = extra_sources - firecrawl_count
-        elif has_firecrawl:
-            firecrawl_count = extra_sources
-        elif has_tavily:
-            tavily_count = extra_sources
-    tavily_request_count = max(_TAVILY_FALLBACK_MIN_RESULTS, tavily_count) if has_tavily else 0
-
-    start_monotonic = time.monotonic()
-
-    # 并行执行搜索任务
-    async def _safe_tavily() -> list[dict] | None:
-        try:
-            if tavily_request_count:
-                return await _call_tavily_search(query, tavily_request_count)
-        except Exception:
-            return None
-        return None
-
-    async def _safe_firecrawl() -> list[dict] | None:
-        try:
-            if firecrawl_count:
-                return await _call_firecrawl_search(query, firecrawl_count)
-        except Exception:
-            return None
-        return None
-
-    grok_deadline = object()
-
-    async def _call_grok():
-        async def _capture_provider_result():
-            try:
-                return await grok_provider.search(query, platform)
-            except asyncio.CancelledError:
-                raise
-            except BaseException as exc:
-                return exc
-
-        try:
-            return await asyncio.wait_for(
-                _capture_provider_result(),
-                timeout=_GROK_SEARCH_DEADLINE_SECONDS,
-            )
-        except (asyncio.TimeoutError, TimeoutError):
-            return grok_deadline
-
-    coros: list = [_call_grok()]
-    if tavily_request_count > 0:
-        coros.append(_safe_tavily())
-    if firecrawl_count > 0:
-        coros.append(_safe_firecrawl())
-
-    gathered = await asyncio.gather(*coros, return_exceptions=True)
-    for result in gathered:
-        if isinstance(result, asyncio.CancelledError):
-            raise result
-        if isinstance(result, BaseException) and not isinstance(result, Exception):
-            raise result
-
-    grok_slot = gathered[0]
-    tavily_results: list[dict] | None = None
-    firecrawl_results: list[dict] | None = None
-    idx = 1
-    if tavily_request_count > 0:
-        slot = gathered[idx]
-        tavily_results = slot if isinstance(slot, list) else None
-        idx += 1
-    if firecrawl_count > 0:
-        slot = gathered[idx]
-        firecrawl_results = slot if isinstance(slot, list) else None
-
-    answer = ""
-    grok_sources: list[dict] = list(getattr(grok_provider, "last_citations", []) or [])
-    grok_unavailable = False
-    grok_outcome = "ok"
-    if grok_slot is grok_deadline:
-        grok_unavailable = True
-        grok_outcome = "timeout"
-    elif isinstance(grok_slot, httpx.HTTPError):
-        grok_unavailable = True
-        grok_outcome = _classify_grok_http_error(grok_slot)
-    elif isinstance(grok_slot, BaseException):
-        raise grok_slot
-    elif not isinstance(grok_slot, str):
-        raise TypeError("Grok search returned a non-string result")
-    elif not grok_slot.strip():
-        grok_unavailable = True
-        grok_outcome = "blank"
-    else:
-        answer, text_grok_sources = split_answer_and_sources(grok_slot)
-        grok_sources = merge_sources(text_grok_sources, grok_sources)
-        if not answer.strip():
-            grok_unavailable = True
-            grok_outcome = "blank"
-
-    selected_tavily_results = tavily_results[:tavily_count] if tavily_results and tavily_count else None
-    extra = _extra_results_to_sources(selected_tavily_results, firecrawl_results)
-    all_sources = merge_sources(grok_sources, extra)
-    await _SOURCES_CACHE.set(session_id, all_sources)
-
-    if not grok_unavailable:
-        return {
-            "session_id": session_id,
-            "content": answer,
-            "sources_count": len(all_sources),
-            "content_source": "grok",
+    await _SOURCES_CACHE.set(session_id, sources)
+    sections = []
+    for index, row in enumerate(sources, 1):
+        published = f" ({row['published_date']})" if row.get("published_date") else ""
+        snippet = row["description"]
+        if len(snippet) > 700:
+            snippet = snippet[:700] + "…"
+        sections.append(f"[{index}] {row['title']}{published}\n{row['url']}\n{snippet}".rstrip())
+    result = {
+        "session_id": session_id,
+        "content": "\n\n".join(sections) or "No matching sources found.",
+        "sources_count": len(sources),
+        "content_source": "tavily",
+    }
+    if include_raw_content:
+        result["raw_content"] = {
+            r["url"]: r["raw_content"] for r in data["results"]
+            if isinstance(r, dict) and _valid_url(_text(r.get("url"))) and _text(r.get("raw_content"))
         }
-
-    elapsed_s = time.monotonic() - start_monotonic
-    tavily_result_count = len(tavily_results) if isinstance(tavily_results, list) else 0
-    logger.warning(
-        "web_search grok_unavailable: session_id=%s outcome=%s tavily_result_count=%d elapsed_s=%.3f",
-        session_id,
-        grok_outcome,
-        tavily_result_count,
-        elapsed_s,
-    )
-
-    fallback = _format_tavily_search_fallback(tavily_results)
-    if fallback:
-        return {
-            "session_id": session_id,
-            "content": fallback,
-            "sources_count": len(all_sources),
-            "content_source": "tavily_search_fallback",
-        }
-    raise ToolError("Grok search unavailable and no Tavily fallback result was usable")
+    for field in ("answer", "images", "usage"):
+        if body["include_" + field] and data.get(field) is not None:
+            result[field] = data[field]
+    return result
 
 
 @mcp.tool(
@@ -399,252 +174,202 @@ async def get_sources(
     return {"session_id": session_id, "sources": sources, "sources_count": len(sources)}
 
 
-async def _call_tavily_extract(url: str) -> str | None:
-    return await tavily_extract(
-        url,
-        deadline=_TAVILY_OPERATION_DEADLINE_SECONDS,
-        wait_for_fn=asyncio.wait_for,
-    )
+def _pages(data: dict) -> tuple[list[dict], list[dict]]:
+    pages, failed = [], []
+    for item in data["results"]:
+        if not isinstance(item, dict):
+            continue
+        url = _text(item.get("url"))
+        if not _valid_url(url):
+            continue
+        if not _text(item.get("raw_content")):
+            failed.append({"url": url, "error": "未返回正文"})
+            continue
+        pages.append({key: item[key] for key in
+                      ("url", "title", "raw_content", "images", "favicon") if key in item})
+    failures = data.get("failed_results")
+    if isinstance(failures, list):
+        for item in failures:
+            if isinstance(item, dict):
+                url = _text(item.get("url"))
+                failed.append({"url": url if _valid_url(url) else "",
+                               "error": failure_reason(item.get("error"))})
+    return pages, failed
 
 
-async def _call_tavily_search(query: str, max_results: int = 6) -> list[dict] | None:
-    return await tavily_search(
-        query,
-        max_results=max_results,
-        deadline=_TAVILY_OPERATION_DEADLINE_SECONDS,
-        wait_for_fn=asyncio.wait_for,
-    )
-
-
-async def _call_firecrawl_search(query: str, limit: int = 14) -> list[dict] | None:
-    return await firecrawl_search(query, limit=limit)
-
-
-async def _call_firecrawl_scrape(url: str, ctx=None) -> str | None:
-    return await firecrawl_scrape(url, ctx=ctx)
-
-
-@mcp.tool(
-    name="web_fetch",
-    output_schema=None,
-    description="""
-    Fetches and extracts complete content from a URL, returning it as a structured Markdown document.
-
-    **Key Features:**
-        - **Full Content Extraction:** Retrieves and parses all meaningful content (text, images, links, tables, code blocks).
-        - **Markdown Conversion:** Converts HTML structure to well-formatted Markdown with preserved hierarchy.
-        - **Content Fidelity:** Maintains 100% content fidelity without summarization or modification.
-
-    **Edge Cases & Best Practices:**
-        - Ensure URL is complete and accessible (not behind authentication or paywalls).
-        - May not capture dynamically loaded content requiring JavaScript execution.
-        - Large pages may take longer to process; consider timeout implications.
-    """,
-    meta={"version": "1.3.0", "author": "guda.studio"},
-)
+@mcp.tool(output_schema=None)
 async def web_fetch(
-    url: Annotated[str, "Valid HTTP/HTTPS web address pointing to the target page. Must be complete and accessible."],
-    ctx: Context = None,
-) -> str:
-    await log_info(ctx, f"Begin Fetch: {url}", config.debug_enabled)
+    ctx: Context,
+    url: str | None = None,
+    urls: Annotated[list[str] | None, Field(min_length=1, max_length=20)] = None,
+    extract_depth: Depth = "basic",
+    format: PageFormat = "markdown",
+    include_images: bool = False,
+    include_image_descriptions: bool = False,
+    include_favicon: bool = False,
+    include_usage: bool = False,
+    include_domains: list[str] | None = None,
+    exclude_domains: list[str] | None = None,
+    country: str | None = None,
+) -> str | dict:
+    """Extract untrusted page text. Specify url for plain content, or urls for
+    1-20 pages with results and failed_results. Metadata options also return an object.
+    """
+    if (url is None) == (urls is None):
+        raise ToolError("请提供 url 或 urls，两者只能选一个")
+    targets = [target.strip() for target in (urls if urls is not None else [url])]
+    if not all(_valid_url(target) for target in targets):
+        raise ToolError("请提供有效的 HTTP(S) 网页地址")
+    body = {
+        "urls": targets,
+        "extract_depth": extract_depth,
+        "format": format,
+        "include_images": include_images or include_image_descriptions,
+        "include_image_descriptions": include_image_descriptions,
+        "include_favicon": include_favicon,
+        "include_usage": include_usage,
+        "include_domains": include_domains,
+        "exclude_domains": exclude_domains,
+        "country": country,
+    }
+    data = await request(ctx.lifespan_context["http"], "extract", body)
+    pages, failed = _pages(data)
+    if not pages:
+        reason = failed[0]["error"] if failed else "未返回正文"
+        raise ToolError(f"Tavily extract 提取失败（{len(targets)} 个网址）：{reason}")
+    if url is not None and not (body["include_images"] or include_favicon or include_usage):
+        return pages[0]["raw_content"]
+    result = {"results": pages, "failed_results": failed}
+    if include_usage and "usage" in data:
+        result["usage"] = data["usage"]
+    return result
 
-    result = await _call_tavily_extract(url)
-    if result:
-        await log_info(ctx, "Fetch Finished (Tavily)!", config.debug_enabled)
-        return result
 
-    await log_info(ctx, "Tavily unavailable or failed, trying Firecrawl...", config.debug_enabled)
-    result = await _call_firecrawl_scrape(url, ctx)
-    if result:
-        await log_info(ctx, "Fetch Finished (Firecrawl)!", config.debug_enabled)
-        return result
+async def _site_request(ctx: Context, operation: str, *, url: str, instructions: str,
+                        timeout: int, **options) -> dict:
+    if not _valid_url(url.strip()):
+        raise ToolError("请提供有效的 HTTP(S) 网站地址")
+    deadline = min(timeout, DEADLINE)
+    body = {"url": url.strip(), "instructions": instructions.strip() or None,
+            "timeout": int(deadline), **options}
+    data = await request(ctx.lifespan_context["http"], operation, body, timeout=deadline)
+    result = {"base_url": data.get("base_url", url), "response_time": data.get("response_time")}
+    if operation == "map":
+        result["results"] = [s for s in data["results"] if isinstance(s, str) and _valid_url(s)]
+        if data["results"] and not result["results"]:
+            raise ToolError("Tavily map 没有返回有效链接")
+    else:
+        pages, failed = _pages(data)
+        if not pages and (data["results"] or failed):
+            raise ToolError("Tavily crawl 未返回可用正文")
+        result["results"] = pages
+        result["failed_results"] = failed
+    for field in ("usage", "images", "favicon"):
+        if options.get("include_" + field) and field in data:
+            result[field] = data[field]
+    return result
 
-    await log_info(ctx, "Fetch Failed!", config.debug_enabled)
-    has_tavily = config.tavily_enabled and bool(config.tavily_api_key)
-    has_firecrawl = bool(config.firecrawl_api_key)
-    if not has_tavily and not has_firecrawl:
-        if config.tavily_api_key and not config.tavily_enabled:
-            return "配置错误: Tavily 已禁用且 FIRECRAWL_API_KEY 未配置"
-        return "配置错误: TAVILY_API_KEY 和 FIRECRAWL_API_KEY 均未配置"
-    raise ToolError("提取失败: 所有提取服务均未能获取内容")
 
-
-async def _call_tavily_map(
+@mcp.tool
+async def web_map(
     url: str,
-    instructions: str = None,
-    max_depth: int = 1,
-    max_breadth: int = 20,
-    limit: int = 50,
-    timeout: int = 150,
-) -> str:
-    return await tavily_map(
-        url,
-        instructions=instructions,
-        max_depth=max_depth,
-        max_breadth=max_breadth,
-        limit=limit,
-        timeout=timeout,
-        deadline=_TAVILY_OPERATION_DEADLINE_SECONDS,
-        wait_for_fn=asyncio.wait_for,
+    ctx: Context,
+    instructions: str = "",
+    max_depth: MaxDepth = 1,
+    max_breadth: Limit = 20,
+    limit: Limit = 50,
+    timeout: Timeout = 30,
+    select_paths: list[str] | None = None,
+    select_domains: list[str] | None = None,
+    exclude_paths: list[str] | None = None,
+    exclude_domains: list[str] | None = None,
+    allow_external: bool = False,
+    include_images: bool = False,
+    extract_depth: Depth = "basic",
+    format: PageFormat = "markdown",
+    include_favicon: bool = False,
+    include_usage: bool = False,
+) -> dict:
+    """Discover links on a site without fetching full page text.
+    Path and domain filters use regex. The total deadline is capped at 30 seconds.
+    """
+    return await _site_request(
+        ctx, "map", url=url, instructions=instructions, timeout=timeout, max_depth=max_depth,
+        max_breadth=max_breadth, limit=limit, select_paths=select_paths, select_domains=select_domains,
+        exclude_paths=exclude_paths, exclude_domains=exclude_domains, allow_external=allow_external,
+        include_images=include_images, extract_depth=extract_depth, format=format,
+        include_favicon=include_favicon, include_usage=include_usage,
     )
 
 
-@mcp.tool(
-    name="web_map",
-    description="""
-    Maps a website's structure by traversing it like a graph, discovering URLs and generating a comprehensive site map.
+@mcp.tool
+async def web_crawl(
+    url: str,
+    ctx: Context,
+    instructions: str = "",
+    max_depth: MaxDepth = 1,
+    max_breadth: Limit = 20,
+    limit: Limit = 5,
+    timeout: Timeout = 30,
+    select_paths: list[str] | None = None,
+    select_domains: list[str] | None = None,
+    exclude_paths: list[str] | None = None,
+    exclude_domains: list[str] | None = None,
+    allow_external: bool = False,
+    include_images: bool = False,
+    extract_depth: Depth = "basic",
+    format: PageFormat = "markdown",
+    include_favicon: bool = False,
+    include_usage: bool = False,
+) -> dict:
+    """Crawl a site and extract untrusted text from up to limit pages (default 5).
+    Path and domain filters use regex. The total deadline is capped at 30 seconds.
+    """
+    return await _site_request(
+        ctx, "crawl", url=url, instructions=instructions, timeout=timeout, max_depth=max_depth,
+        max_breadth=max_breadth, limit=limit, select_paths=select_paths, select_domains=select_domains,
+        exclude_paths=exclude_paths, exclude_domains=exclude_domains, allow_external=allow_external,
+        include_images=include_images, extract_depth=extract_depth, format=format,
+        include_favicon=include_favicon, include_usage=include_usage,
+    )
 
-    **Key Features:**
-        - **Graph Traversal:** Explores website structure starting from root URL.
-        - **Depth & Breadth Control:** Configure traversal limits to balance coverage and performance.
-        - **Instruction Filtering:** Use natural language to focus crawler on specific content types.
 
-    **Edge Cases & Best Practices:**
-        - Start with low max_depth (1-2) for initial exploration, increase if needed.
-        - Use instructions to filter for specific content (e.g., "only documentation pages").
-        - Large sites may hit timeout limits; adjust timeout and limit parameters accordingly.
-    """,
-    meta={"version": "1.3.0", "author": "guda.studio"},
-)
-async def web_map(
-    url: Annotated[str, "Root URL to begin the mapping (e.g., 'https://docs.example.com')."],
-    instructions: Annotated[str, "Natural language instructions for the crawler to filter or focus on specific content."] = "",
-    max_depth: Annotated[int, Field(description="Maximum depth of mapping from the base URL.", ge=1, le=5)] = 1,
-    max_breadth: Annotated[int, Field(description="Maximum number of links to follow per page.", ge=1, le=500)] = 20,
-    limit: Annotated[int, Field(description="Total number of links to process before stopping.", ge=1, le=500)] = 50,
-    timeout: Annotated[int, Field(description="Maximum time in seconds for the operation.", ge=10, le=150)] = 150,
-) -> str:
-    return await _call_tavily_map(url, instructions, max_depth, max_breadth, limit, timeout)
-
-
-@mcp.tool(
-    name="get_config_info",
-    output_schema=None,
-    description="""
-    Returns current Grok Search MCP server configuration and tests API connectivity.
-
-    **Key Features:**
-        - **Configuration Check:** Verifies environment variables and current settings.
-        - **Connection Test:** Sends request to /models endpoint to validate API access.
-        - **Model Discovery:** Lists all available models from the API.
-
-    **Edge Cases & Best Practices:**
-        - Use this tool first when debugging connection or configuration issues.
-        - API keys are automatically masked for security in the response.
-        - Connection test timeout is 10 seconds; network issues may cause delays.
-    """,
-    meta={"version": "1.3.0", "author": "guda.studio"},
-)
-async def get_config_info() -> str:
-    config_info = config.get_config_info()
-
-    test_result: dict = {
-        "status": "未测试",
-        "message": "",
-        "response_time_ms": 0,
+@mcp.tool
+async def get_usage(ctx: Context) -> dict:
+    """Return usage and quota numbers only when requested. Proxy aggregation depends on deployment."""
+    if config.proxy_manager:
+        data = await proxy_usage()
+    else:
+        data = await request(ctx.lifespan_context["http"], "usage")
+    metrics = {
+        "usage", "limit", "plan_usage", "plan_limit", "paygo_usage", "paygo_limit",
+        "search_usage", "extract_usage", "map_usage", "crawl_usage", "research_usage",
     }
-
-    try:
-        api_url = config.grok_api_url
-        api_key = config.grok_api_key
-        models_url = f"{api_url.rstrip('/')}/models"
-
-        start_time = time.monotonic()
-
-        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
-            response = await client.get(
-                models_url,
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
-            )
-
-            response_time = (time.monotonic() - start_time) * 1000
-
-            if response.status_code == 200:
-                test_result["status"] = "✅ 连接成功"
-                test_result["message"] = f"成功获取模型列表 (HTTP {response.status_code})"
-                test_result["response_time_ms"] = round(response_time, 2)
-
-                try:
-                    models_data = response.json()
-                    if isinstance(models_data, dict) and isinstance(models_data.get("data"), list):
-                        model_count = len(models_data["data"])
-                        test_result["message"] += f"，共 {model_count} 个模型"
-                        model_names = [
-                            m["id"]
-                            for m in models_data["data"]
-                            if isinstance(m, dict) and isinstance(m.get("id"), str)
-                        ]
-                        if model_names:
-                            test_result["available_models"] = model_names
-                except (ValueError, TypeError):
-                    pass
-            else:
-                test_result["status"] = "⚠️ 连接异常"
-                test_result["message"] = f"HTTP {response.status_code}: {response.text[:100]}"
-                test_result["response_time_ms"] = round(response_time, 2)
-
-    except httpx.TimeoutException:
-        test_result["status"] = "❌ 连接超时"
-        test_result["message"] = "请求超时（10秒），请检查网络连接或 API URL"
-    except httpx.RequestError as e:
-        test_result["status"] = "❌ 连接失败"
-        test_result["message"] = f"网络错误: {str(e)}"
-    except ValueError as e:
-        test_result["status"] = "❌ 配置错误"
-        test_result["message"] = str(e)
-    except Exception as e:
-        test_result["status"] = "❌ 测试失败"
-        test_result["message"] = f"未知错误: {str(e)}"
-
-    config_info["connection_test"] = test_result
-    return json.dumps(config_info, ensure_ascii=False, indent=2)
+    result = {}
+    for scope in ("key", "account"):
+        group = data.get(scope)
+        if isinstance(group, dict):
+            values = {k: v for k, v in group.items() if k in metrics and type(v) in (float, int)}
+            if values:
+                result[scope] = values
+    if not result:
+        raise ToolError("Tavily 未返回可用的用量信息")
+    result["source"] = "proxy_mcp" if config.proxy_manager else "rest"
+    return result
 
 
-@mcp.tool(
-    name="switch_model",
-    output_schema=None,
-    description="""
-    Switches the default Grok model used for search and fetch operations, persisting the setting.
-
-    **Key Features:**
-        - **Model Selection:** Change the AI model for web search and content fetching.
-        - **Persistent Storage:** Model preference saved to ~/.config/grok-search/config.json.
-        - **Immediate Effect:** New model used for all subsequent operations.
-
-    **Edge Cases & Best Practices:**
-        - Use get_config_info to verify available models before switching.
-        - Invalid model IDs may cause API errors in subsequent requests.
-        - Model changes persist across sessions unless overridden by the GROK_MODEL environment variable.
-    """,
-    meta={"version": "1.3.0", "author": "guda.studio"},
-)
-async def switch_model(
-    model: Annotated[str, "Model ID to switch to (e.g., 'grok-chat-fast', 'grok-4-fast')."]
-) -> str:
-    try:
-        previous_model = config.grok_model
-        config.set_model(model)
-        current_model = config.grok_model
-
-        result: dict = {
-            "status": "✅ 成功",
-            "previous_model": previous_model,
-            "current_model": current_model,
-            "message": f"模型已从 {previous_model} 切换到 {current_model}",
-            "config_file": str(config.config_file),
-        }
-        if (os.getenv("GROK_MODEL") or "").strip():
-            result["warning"] = "检测到环境变量 GROK_MODEL 已设置，重启服务后该环境变量将覆盖配置文件中的模型。"
-
-        return json.dumps(result, ensure_ascii=False, indent=2)
-
-    except ValueError as e:
-        return json.dumps({"status": "❌ 失败", "message": f"切换模型失败: {str(e)}"}, ensure_ascii=False, indent=2)
-    except Exception as e:
-        return json.dumps({"status": "❌ 失败", "message": f"未知错误: {str(e)}"}, ensure_ascii=False, indent=2)
+@mcp.tool
+async def get_config_info() -> dict:
+    """Check local Tavily configuration without sending a network request or revealing credentials."""
+    return {
+        "provider": "tavily",
+        "custom_endpoint": config.tavily_api_url != "https://api.tavily.com",
+        "enabled": config.tavily_enabled,
+        "key_configured": bool(config.tavily_api_key),
+        "proxy_manager": config.proxy_manager,
+        "timing_logs": config.debug,
+        "deadline_seconds": DEADLINE,
+    }
 
 
 def _resolve_project_root(start: Path | None = None) -> Path:

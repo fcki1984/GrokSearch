@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0 - 2026-12-12 (Tavily-only branch)
+
+- Use one Tavily request per search with a shared HTTP client. Keep `grok-search` and add `tavily-search` as equivalent entry points. Remove Grok, Firecrawl, model selection and the `tenacity` dependency.
+- Return numbered excerpts, links and available dates. Cache all unique sources for `get_sources`, including searches with legacy `extra_sources=0`. Add search filters, optional answers, raw content, images and usage.
+- Keep plain single-page extraction and add batch results with partial failures. Add `web_crawl`, extend `web_map` and report sanitized upstream errors.
+- Add `get_usage`, local configuration checks, optional timing logs and TavilyProxyManager support. See the [migration guide](README.md) for deployment and rollback.
+
 ## 0.2.3
 
 ### Bug Fixes & Reliability

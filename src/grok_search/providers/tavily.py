@@ -1,139 +1,118 @@
 import asyncio
 import json
+import sys
+import time
+from contextlib import asynccontextmanager
 
 import httpx
+from fastmcp.exceptions import ToolError
 
 from ..config import config
 
+DEADLINE = 30.0
 
-async def tavily_extract(url: str, *, deadline: float = 30.0, wait_for_fn=None) -> str | None:
-    api_url = config.tavily_api_url
-    api_key = config.tavily_api_key
-    if not config.tavily_enabled or not api_key:
-        return None
-    endpoint = f"{api_url.rstrip('/')}/extract"
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    body = {"urls": [url], "format": "markdown"}
-    wait_for = wait_for_fn or asyncio.wait_for
 
-    async def _request() -> str | None:
-        async with httpx.AsyncClient(timeout=deadline, follow_redirects=True) as client:
-            response = await client.post(endpoint, headers=headers, json=body)
-            response.raise_for_status()
-            data = response.json()
-            results = data.get("results") if isinstance(data, dict) else None
-            if isinstance(results, list) and results:
-                first = results[0]
-                content = first.get("raw_content", "") if isinstance(first, dict) else ""
-                return content if isinstance(content, str) and content.strip() else None
-            return None
+def _timing(operation: str, status: str, start: float) -> None:
+    if config.debug:
+        elapsed = (time.monotonic() - start) * 1000
+        print(f"tavily operation={operation} status={status} elapsed_ms={elapsed:.0f}",
+              file=sys.stderr, flush=True)
+
+
+@asynccontextmanager
+async def lifespan(server):
+    async with httpx.AsyncClient(timeout=DEADLINE, limits=httpx.Limits(keepalive_expiry=30)) as client:
+        yield {"http": client}
+
+
+def failure_reason(value) -> str:
+    """Map known failures without echoing upstream bodies, URLs or credentials."""
+    detail = json.dumps(value, ensure_ascii=False).lower()
+    for needle, reason in (
+        ("invalid url format", "URL 校验失败 (Invalid URL format)"),
+        ("not found", "页面不存在或无法访问"),
+        ("access denied", "访问被拒绝"),
+        ("forbidden", "访问被拒绝"),
+        ("timed out", "提取超时"),
+        ("timeout", "提取超时"),
+        ("robots.txt", "站点抓取限制"),
+        ("failed validation", "参数校验失败"),
+    ):
+        if needle in detail:
+            return reason
+    return "未能获取可用内容"
+
+
+async def request(client: httpx.AsyncClient, operation: str, body: dict | None = None,
+                  *, timeout: float = DEADLINE) -> dict:
+    url = f"{config.tavily_api_url}/{operation}"
+    headers = config.headers()
+    if operation == "search" and config.proxy_manager:
+        # TavilyProxyManager's cache key omits dates and several output options.
+        url += "?no_cache=true"
+    start = time.monotonic()
+    status = "cancelled"
+    try:
+        if body is None:
+            call = client.get(url, headers=headers)
+        else:
+            payload = {key: value for key, value in body.items() if value is not None}
+            call = client.post(url, headers=headers, json=payload)
+        response = await asyncio.wait_for(call, timeout=timeout)
+        status = f"http_{response.status_code}"
+    except (asyncio.TimeoutError, httpx.TimeoutException):
+        status = "timeout"
+        raise ToolError(f"Tavily {operation} 超时（{timeout:g} 秒）") from None
+    except (httpx.HTTPError, httpx.InvalidURL, UnicodeError):
+        status = "network_error"
+        raise ToolError(f"Tavily {operation} 网络请求失败") from None
+    finally:
+        _timing(operation, status, start)
 
     try:
-        return await wait_for(_request(), timeout=deadline)
+        data = response.json()
+    except ValueError:
+        data = None
+    if not response.is_success:
+        status = response.status_code
+        reason = {401: "认证失败", 403: "访问被拒绝", 429: "请求限流", 432: "额度不足"}.get(status)
+        raise ToolError(f"Tavily {operation} HTTP {status}：{reason or failure_reason(data)}")
+    if not isinstance(data, dict):
+        raise ToolError(f"Tavily {operation} 响应不是有效 JSON 对象")
+    if data.get("error"):
+        raise ToolError(f"Tavily {operation}：{failure_reason(data['error'])}")
+    if operation != "usage" and not isinstance(data.get("results"), list):
+        raise ToolError(f"Tavily {operation} 响应缺少有效的 results 数组")
+    return data
+
+
+async def proxy_usage() -> dict:
+    # Proxy versions differ in how they aggregate usage. Keep the upstream groups.
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    url = f"{config.tavily_api_url}/mcp"
+    headers = config.headers()
+
+    async def read_usage():
+        async with httpx.AsyncClient(headers=headers, timeout=DEADLINE) as client:
+            async with streamable_http_client(url, http_client=client) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    result = await session.call_tool("tavily-usage", {})
+                    if not result.isError:
+                        return result.structuredContent
+
+    start = time.monotonic()
+    status = "error"
+    try:
+        data = await asyncio.wait_for(read_usage(), timeout=DEADLINE)
+        if isinstance(data, dict):
+            status = "ok"
     except Exception:
-        return None
-
-
-async def tavily_search(
-    query: str,
-    max_results: int = 6,
-    *,
-    deadline: float = 30.0,
-    wait_for_fn=None,
-) -> list[dict] | None:
-    api_key = config.tavily_api_key
-    if not config.tavily_enabled or not api_key:
-        return None
-    endpoint = f"{config.tavily_api_url.rstrip('/')}/search"
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    body = {
-        "query": query,
-        "max_results": max_results,
-        "search_depth": "advanced",
-        "include_raw_content": False,
-        "include_answer": False,
-    }
-    wait_for = wait_for_fn or asyncio.wait_for
-
-    async def _request() -> list[dict] | None:
-        async with httpx.AsyncClient(timeout=deadline, follow_redirects=True) as client:
-            response = await client.post(endpoint, headers=headers, json=body)
-            response.raise_for_status()
-            data = response.json()
-            results = data.get("results", []) if isinstance(data, dict) else []
-            if not isinstance(results, list) or not results:
-                return None
-            return [
-                {
-                    "title": r.get("title", ""),
-                    "url": r.get("url", ""),
-                    "content": r.get("content", ""),
-                    "score": r.get("score", 0),
-                }
-                for r in results
-                if isinstance(r, dict)
-            ] or None
-
-    try:
-        return await wait_for(_request(), timeout=deadline)
-    except Exception:
-        return None
-
-
-async def tavily_map(
-    url: str,
-    instructions: str | None = None,
-    max_depth: int = 1,
-    max_breadth: int = 20,
-    limit: int = 50,
-    timeout: int = 150,
-    *,
-    deadline: float = 30.0,
-    wait_for_fn=None,
-) -> str:
-    api_url = config.tavily_api_url
-    api_key = config.tavily_api_key
-    if not config.tavily_enabled:
-        return "配置错误: Tavily 已禁用"
-    if not api_key:
-        return "配置错误: TAVILY_API_KEY 未配置，请设置环境变量 TAVILY_API_KEY"
-
-    effective_timeout = min(float(timeout), deadline)
-    endpoint = f"{api_url.rstrip('/')}/map"
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    body: dict = {
-        "url": url,
-        "max_depth": max_depth,
-        "max_breadth": max_breadth,
-        "limit": limit,
-        "timeout": effective_timeout,
-    }
-    if instructions:
-        body["instructions"] = instructions
-    wait_for = wait_for_fn or asyncio.wait_for
-
-    async def _request() -> str:
-        async with httpx.AsyncClient(timeout=effective_timeout, follow_redirects=True) as client:
-            response = await client.post(endpoint, headers=headers, json=body)
-            response.raise_for_status()
-            data = response.json()
-            if not isinstance(data, dict):
-                data = {}
-            return json.dumps(
-                {
-                    "base_url": data.get("base_url", ""),
-                    "results": data.get("results", []),
-                    "response_time": data.get("response_time", 0),
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-
-    try:
-        return await wait_for(_request(), timeout=effective_timeout)
-    except (httpx.TimeoutException, asyncio.TimeoutError, TimeoutError):
-        return f"映射超时: 请求超过{effective_timeout}秒"
-    except httpx.HTTPStatusError as e:
-        return f"HTTP错误: {e.response.status_code} - {e.response.text[:200]}"
-    except Exception as e:
-        return f"映射错误: {str(e)}"
+        raise ToolError("无法获取代理用量，请检查代理的 /mcp 和认证配置") from None
+    finally:
+        _timing("proxy_usage", status, start)
+    if not isinstance(data, dict):
+        raise ToolError("代理未返回用量")
+    return data
