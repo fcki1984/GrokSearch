@@ -9,10 +9,24 @@ from fastmcp.exceptions import ToolError
 DISPLAY_TZ = timezone(timedelta(hours=8))
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _TIMESTAMP = re.compile(
-    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?P<seconds>:\d{2}(?:\.\d{1,6})?)?"
-    r"(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)"
+    r"(?P<head>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2})"
+    r"(?P<seconds>:(?P<sec>\d{2})(?:\.(?P<frac>\d{1,9}))?)?"
+    r"(?P<tz>[Zz]|(?P<sign>[+-])(?P<tz_h>[01]\d|2[0-3]):?(?P<tz_m>[0-5]\d))"
 )
 _RFC_ZONE = re.compile(r"\s(?:UT|UTC|GMT|Z|[+-](?:[01]\d|2[0-3])[0-5]\d)$", re.IGNORECASE)
+
+
+def _parse_iso_match(match: re.Match[str]) -> datetime:
+    iso = match["head"]
+    if match["sec"] is not None:
+        iso += f":{match['sec']}"
+        if match["frac"]:
+            iso += f".{match['frac'][:6]}"
+    if match["tz"] in ("Z", "z"):
+        iso += "+00:00"
+    else:
+        iso += f"{match['sign']}{match['tz_h']}:{match['tz_m']}"
+    return datetime.fromisoformat(iso)
 
 
 def published_at(value: str) -> datetime | None:
@@ -20,8 +34,8 @@ def published_at(value: str) -> datetime | None:
     if not value:
         return None
     try:
-        if _TIMESTAMP.fullmatch(value):
-            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if match := _TIMESTAMP.fullmatch(value):
+            stamp = _parse_iso_match(match)
         elif _RFC_ZONE.search(value):
             stamp = parsedate_to_datetime(value)
         else:
@@ -41,7 +55,7 @@ def _bound(value: str | None, *, end: bool) -> datetime | None:
     match = _TIMESTAMP.fullmatch(value)
     if not match:
         raise ValueError
-    stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    stamp = _parse_iso_match(match)
     if end and not match["seconds"]:
         stamp = stamp.replace(second=59, microsecond=999999)
     return stamp

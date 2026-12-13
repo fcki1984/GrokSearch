@@ -23,6 +23,8 @@ def upstream(monkeypatch):
     monkeypatch.setenv("TAVILY_ENABLED", "true")
     monkeypatch.setenv("TAVILY_PROXY_MANAGER", "false")
     monkeypatch.setenv("TAVILY_DEBUG", "false")
+    monkeypatch.delenv("TAVILY_SEARCH_TIMEOUT", raising=False)
+    monkeypatch.delenv("TAVILY_MAX_CONCURRENCY", raising=False)
     monkeypatch.setenv("GROK_API_URL", "https://unused.invalid")
     monkeypatch.setenv("GROK_API_KEY", "unused")
     monkeypatch.setenv("FIRECRAWL_API_KEY", "unused")
@@ -31,8 +33,9 @@ def upstream(monkeypatch):
     async def send(self, request):
         assert request.url.host == "api.example"
         assert request.headers["authorization"] == "Bearer synthetic-credential"
+        raw = await request.aread()
         calls.append((request.method, request.url.raw_path.decode(),
-                      json.loads(request.content) if request.content else None))
+                      json.loads(raw) if raw else None))
         response = responses.pop(0)
         if isinstance(response, Exception):
             raise response
@@ -73,8 +76,11 @@ async def test_mcp_surface_and_redacted_config(client, upstream):
     assert {"query", "queries"} <= search["properties"].keys()
     assert "model" not in tools["web_search"]["properties"]
     assert "urls" in tools["web_fetch"]["properties"]
+    assert not ({"extract_depth", "format", "include_images", "include_favicon"}
+                & tools["web_map"]["properties"].keys())
     info = await call(client, "get_config_info")
     assert info["provider"] == "tavily" and info["key_configured"]
+    assert info["search_timeout_seconds"] == 15.0 and info["max_concurrency"] == 5
     assert "credential" not in str(info) and "api.example" not in str(info)
     assert upstream[0] == []
 
@@ -164,7 +170,7 @@ async def test_cancelling_batch_stops_all_inflight_searches(monkeypatch):
     started, stopped = set(), set()
     ready = asyncio.Event()
 
-    async def hang(client, operation, body):
+    async def hang(client, operation, body, *, timeout=tavily.DEADLINE):
         started.add(body["query"])
         if len(started) == 3:
             ready.set()
@@ -352,6 +358,8 @@ async def test_no_matches_and_missing_sessions(client, upstream):
 @pytest.mark.parametrize("options", [
     {"query": " "}, {"max_results": 21}, {"time_range": "day", "start_date": "2025-01-01"},
     {"start_date": "2025-02-01", "end_date": "2025-01-01"}, {"country": "china", "topic": "news"},
+    {"chunks_per_source": 2}, {"chunks_per_source": 2, "search_depth": "fast"},
+    {"chunks_per_source": 2, "auto_parameters": True},
 ])
 async def test_invalid_search_is_local(client, upstream, options):
     await error(client, "web_search", **{"query": "x", **options})
@@ -530,3 +538,119 @@ async def test_toggle_builtin_tools_no_git_stays_in_cwd_and_validates_inputs(tmp
     (workdir / ".claude" / "settings.json").write_text("{corrupt", encoding="utf-8")
     err_resp = json.loads(await server.toggle_builtin_tools("status"))
     assert "error" in err_resp
+
+
+@pytest.mark.asyncio
+async def test_remote_protocol_error_retries_once_and_redirects_are_followed(client, upstream):
+    calls, replies = upstream
+    replies.extend([
+        httpx.RemoteProtocolError("stale connection"),
+        httpx.Response(307, headers={"location": "https://api.example/base/search"}),
+        {"results": [{"url": A, "title": "Recovered"}]},
+    ])
+    result = await call(client, "web_search", query="retry")
+    assert result["sources_count"] == 1
+    assert len(calls) == 3
+
+    replies.extend([
+        httpx.RemoteProtocolError("closed again"),
+        httpx.RemoteProtocolError("still closed"),
+    ])
+    msg = await error(client, "web_search", query="fail")
+    assert "网络请求失败" in msg
+    assert len(calls) == 5
+
+
+@pytest.mark.asyncio
+async def test_proxy_usage_extracts_structured_and_text_json():
+    structured = SimpleNamespace(isError=False, structuredContent={"key": {"usage": 3}}, content=[])
+    assert tavily._extract_mcp_usage(structured) == {"key": {"usage": 3}}
+
+    text_only = SimpleNamespace(
+        isError=False,
+        structuredContent=None,
+        content=[SimpleNamespace(text='{"account": {"plan_usage": 9}}')],
+    )
+    assert tavily._extract_mcp_usage(text_only) == {"account": {"plan_usage": 9}}
+
+    bad_text = SimpleNamespace(isError=False, structuredContent=None, content=[SimpleNamespace(text="not json")])
+    assert tavily._extract_mcp_usage(bad_text) is None
+
+    errored = SimpleNamespace(isError=True, structuredContent={"key": {"usage": 1}}, content=[])
+    assert tavily._extract_mcp_usage(errored) is None
+
+
+@pytest.mark.asyncio
+async def test_max_concurrency_and_search_timeout_config(client, monkeypatch):
+    monkeypatch.setenv("TAVILY_MAX_CONCURRENCY", "2")
+    monkeypatch.setenv("TAVILY_SEARCH_TIMEOUT", "12.5")
+    info = await call(client, "get_config_info")
+    assert info["max_concurrency"] == 2 and info["search_timeout_seconds"] == 12.5
+
+    active = 0
+    peak = 0
+    seen_timeouts = []
+
+    async def fake_request(http_client, operation, body=None, *, timeout=tavily.DEADLINE):
+        nonlocal active, peak
+        seen_timeouts.append(timeout)
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.03)
+        active -= 1
+        return {"results": [{"url": A, "title": body["query"]}]}
+
+    monkeypatch.setattr(server, "request", fake_request)
+    batch = await call(client, "web_search", queries=["q1", "q2", "q3", "q4", "q5"])
+    assert len(batch["results"]) == 5
+    assert peak == 2
+    assert seen_timeouts == [12.5] * 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key,value", [
+    ("TAVILY_SEARCH_TIMEOUT", "0"),
+    ("TAVILY_SEARCH_TIMEOUT", "31"),
+    ("TAVILY_SEARCH_TIMEOUT", "abc"),
+    ("TAVILY_MAX_CONCURRENCY", "0"),
+    ("TAVILY_MAX_CONCURRENCY", "6"),
+    ("TAVILY_MAX_CONCURRENCY", "abc"),
+])
+async def test_invalid_tuning_env_rejected_locally(client, upstream, monkeypatch, key, value):
+    monkeypatch.setenv(key, value)
+    assert key in await error(client, "web_search", query="test")
+    assert not upstream[0]
+
+
+@pytest.mark.asyncio
+async def test_web_fetch_deduplicates_urls_and_pages(client, upstream):
+    calls, replies = upstream
+    replies.append({
+        "results": [
+            {"url": A, "raw_content": " "},
+            {"url": f" {A} ", "raw_content": "# First", "title": "A"},
+            {"url": A, "raw_content": "# Duplicate"},
+            {"url": B, "raw_content": "# Second"},
+        ]
+    })
+    batch = await call(client, "web_fetch", urls=[A, f" {A} ", B])
+    assert calls[0][2]["urls"] == [A, B]
+    assert [p["url"] for p in batch["results"]] == [A, B]
+    assert batch["results"][0]["raw_content"] == "# First"
+    assert batch["failed_results"] == []
+
+
+@pytest.mark.asyncio
+async def test_publication_timestamps_support_nanoseconds_lowercase_z_and_compact_offset(client, upstream):
+    upstream[1].append({"results": [
+        {"url": A, "title": "nano", "published_date": "2026-12-12T03:00:00.123456789z"},
+        {"url": B, "title": "compact", "published_date": "2026-12-12T11:30:00+0800"},
+        {"url": "https://bad.example", "title": "bad", "published_date": "2026-12-12T03:00.123Z"},
+    ]})
+    result = await call(client, "web_search", query="sample",
+                        start_date="2026-12-12T10:55+0800", end_date="2026-12-12T12:00:00.500000999+08:00")
+    assert result["sources_count"] == 2
+    assert result["time_filter"] == {"candidates": 3, "missing_timestamp": 1, "outside_window": 0}
+    saved = await call(client, "get_sources", session_id=result["session_id"])
+    assert saved["sources"][0]["published_date"] == "2026-12-12T11:00:00.123456+08:00"
+    assert saved["sources"][1]["published_date"] == "2026-12-12T11:30:00+08:00"

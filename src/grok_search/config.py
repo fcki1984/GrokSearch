@@ -1,7 +1,12 @@
+import math
 import os
 from urllib.parse import urlsplit
 
 from fastmcp.exceptions import ToolError
+
+DEFAULT_SEARCH_TIMEOUT = 15.0
+MAX_DEADLINE = 30.0
+DEFAULT_MAX_CONCURRENCY = 5
 
 
 def _enabled(name: str, default: str = "false") -> bool:
@@ -33,6 +38,32 @@ class Config:
     @property
     def debug(self) -> bool:
         return _enabled("TAVILY_DEBUG")
+
+    @property
+    def search_timeout(self) -> float:
+        raw = os.getenv("TAVILY_SEARCH_TIMEOUT", "").strip()
+        if not raw:
+            return DEFAULT_SEARCH_TIMEOUT
+        try:
+            value = float(raw)
+        except ValueError:
+            raise ToolError("TAVILY_SEARCH_TIMEOUT 必须是 1 到 30 之间的秒数") from None
+        if not math.isfinite(value) or not (1.0 <= value <= MAX_DEADLINE):
+            raise ToolError("TAVILY_SEARCH_TIMEOUT 必须是 1 到 30 之间的秒数")
+        return value
+
+    @property
+    def max_concurrency(self) -> int:
+        raw = os.getenv("TAVILY_MAX_CONCURRENCY", "").strip()
+        if not raw:
+            return DEFAULT_MAX_CONCURRENCY
+        try:
+            value = int(raw)
+        except ValueError:
+            raise ToolError("TAVILY_MAX_CONCURRENCY 必须是 1 到 5 之间的整数") from None
+        if not (1 <= value <= DEFAULT_MAX_CONCURRENCY):
+            raise ToolError("TAVILY_MAX_CONCURRENCY 必须是 1 到 5 之间的整数")
+        return value
 
     @property
     def tavily_api_key(self) -> str:

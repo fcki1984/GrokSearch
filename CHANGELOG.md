@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.3 - 2026-12-13
+
+- Enable HTTP redirects (`follow_redirects=True`) on Tavily clients and retry once within the same deadline when a pooled keep-alive connection hits `RemoteProtocolError`.
+- Remove `/crawl`-only parameters (`extract_depth`, `format`, `include_images`, `include_favicon`) from `web_map` and add `TextContent` JSON fallback plus timeout handling to `proxy_usage`.
+- Add `TAVILY_SEARCH_TIMEOUT` (1–30s, default 15s) and `TAVILY_MAX_CONCURRENCY` (1–5, default 5) to bound batch search tail latency and proxy concurrency, and expose them in `get_config_info`.
+- Deduplicate `web_fetch` target URLs and extracted pages, validate `chunks_per_source` locally for `search_depth=advanced`, support nanosecond/lowercase-`z`/compact-offset ISO timestamps in `publication.py`, and re-raise any non-`Exception` `BaseException` cleanly in batch searches.
+
 ## 0.3.2 - 2026-12-13
 
 - Add parallel `queries` to `web_search` for up to five terms. Keep the single `query` response unchanged. Each distinct term uses one Tavily request and has its own result limit and source session.

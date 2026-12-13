@@ -65,4 +65,6 @@ def merge_sources(*source_lists: list[dict]) -> list[dict]:
                 for field in ("title", "description", "favicon"):
                     if not existing.get(field) and item.get(field):
                         existing[field] = item[field]
+                if "score" not in existing and "score" in item:
+                    existing["score"] = item["score"]
     return merged

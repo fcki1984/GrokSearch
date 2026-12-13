@@ -127,11 +127,16 @@ async def web_search(
     topic = topic or ("news" if window.precise else "general")
     if country and topic != "general":
         raise ToolError("country 仅适用于 topic=general")
+    effective_depth = search_depth or (None if auto_parameters else "basic")
+    if chunks_per_source is not None and effective_depth != "advanced":
+        raise ToolError("chunks_per_source 仅适用于 search_depth=advanced")
+    search_timeout = config.search_timeout
+    max_concurrency = config.max_concurrency
     limit = max_results if max_results is not None else (extra_sources or 5)
     options = {
         "max_results": 20 if window.precise else limit,
         "topic": topic,
-        "search_depth": search_depth or (None if auto_parameters else "basic"),
+        "search_depth": effective_depth,
         "time_range": time_range,
         "start_date": window.start_date,
         "end_date": window.end_date,
@@ -150,16 +155,22 @@ async def web_search(
 
     async def search(term: str) -> dict:
         body = {"query": f"{term} {platform.strip()}".strip(), **options}
-        data = await request(ctx.lifespan_context["http"], "search", body)
+        data = await request(ctx.lifespan_context["http"], "search", body, timeout=search_timeout)
         return await _search_result(data, window, limit, options)
 
     if queries is None:
         return await search(terms[0])
 
-    outcomes = await asyncio.gather(*(search(term) for term in terms), return_exceptions=True)
+    semaphore = asyncio.Semaphore(max_concurrency)
+
+    async def bounded_search(term: str) -> dict:
+        async with semaphore:
+            return await search(term)
+
+    outcomes = await asyncio.gather(*(bounded_search(term) for term in terms), return_exceptions=True)
     results, failed = [], []
     for term, outcome in zip(terms, outcomes):
-        if isinstance(outcome, asyncio.CancelledError):
+        if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
             raise outcome
         if isinstance(outcome, Exception):
             reason = str(outcome) if isinstance(outcome, ToolError) else "搜索失败"
@@ -220,17 +231,27 @@ async def get_sources(session_id: str) -> dict:
 
 def _pages(data: dict) -> tuple[list[dict], list[dict]]:
     pages, failed = [], []
+    seen_pages: set[str] = set()
+    empty_urls: list[str] = []
     for item in data["results"]:
         if not isinstance(item, dict):
             continue
         url = _text(item.get("url"))
-        if not _valid_url(url):
+        if not _valid_url(url) or url in seen_pages:
             continue
         if not _text(item.get("raw_content")):
-            failed.append({"url": url, "error": "未返回正文"})
+            if url not in empty_urls:
+                empty_urls.append(url)
             continue
-        pages.append({key: item[key] for key in
-                      ("url", "title", "raw_content", "images", "favicon") if key in item})
+        seen_pages.add(url)
+        page = {"url": url}
+        for key in ("title", "raw_content", "images", "favicon"):
+            if key in item:
+                page[key] = item[key]
+        pages.append(page)
+    for url in empty_urls:
+        if url not in seen_pages:
+            failed.append({"url": url, "error": "未返回正文"})
     failures = data.get("failed_results")
     if isinstance(failures, list):
         for item in failures:
@@ -259,7 +280,7 @@ async def web_fetch(
     """Extract page text from either url or urls. Batches and metadata requests return results and failed_results."""
     if (url is None) == (urls is None):
         raise ToolError("请提供 url 或 urls，两者只能选一个")
-    targets = [target.strip() for target in (urls if urls is not None else [url])]
+    targets = list(dict.fromkeys(target.strip() for target in (urls if urls is not None else [url])))
     if not all(_valid_url(target) for target in targets):
         raise ToolError("请提供有效的 HTTP(S) 网页地址")
     body = {
@@ -289,13 +310,14 @@ async def web_fetch(
 
 async def _site_request(ctx: Context, operation: str, *, url: str, instructions: str,
                         timeout: int, **options) -> dict:
-    if not _valid_url(url.strip()):
+    cleaned_url = url.strip()
+    if not _valid_url(cleaned_url):
         raise ToolError("请提供有效的 HTTP(S) 网站地址")
     deadline = min(timeout, DEADLINE)
-    body = {"url": url.strip(), "instructions": instructions.strip() or None,
+    body = {"url": cleaned_url, "instructions": instructions.strip() or None,
             "timeout": int(deadline), **options}
     data = await request(ctx.lifespan_context["http"], operation, body, timeout=deadline)
-    result = {"base_url": data.get("base_url", url), "response_time": data.get("response_time")}
+    result = {"base_url": data.get("base_url", cleaned_url), "response_time": data.get("response_time")}
     if operation == "map":
         result["results"] = [s for s in data["results"] if isinstance(s, str) and _valid_url(s)]
         if data["results"] and not result["results"]:
@@ -326,10 +348,6 @@ async def web_map(
     exclude_paths: list[str] | None = None,
     exclude_domains: list[str] | None = None,
     allow_external: bool = False,
-    include_images: bool = False,
-    extract_depth: Depth = "basic",
-    format: PageFormat = "markdown",
-    include_favicon: bool = False,
     include_usage: bool = False,
 ) -> dict:
     """List URLs discovered on a site. Path and domain filters accept regex. Timeout is capped at 30s."""
@@ -337,8 +355,7 @@ async def web_map(
         ctx, "map", url=url, instructions=instructions, timeout=timeout, max_depth=max_depth,
         max_breadth=max_breadth, limit=limit, select_paths=select_paths, select_domains=select_domains,
         exclude_paths=exclude_paths, exclude_domains=exclude_domains, allow_external=allow_external,
-        include_images=include_images, extract_depth=extract_depth, format=format,
-        include_favicon=include_favicon, include_usage=include_usage,
+        include_usage=include_usage,
     )
 
 
@@ -406,6 +423,8 @@ async def get_config_info() -> dict:
         "key_configured": bool(config.tavily_api_key),
         "proxy_manager": config.proxy_manager,
         "timing_logs": config.debug,
+        "search_timeout_seconds": config.search_timeout,
+        "max_concurrency": config.max_concurrency,
         "deadline_seconds": DEADLINE,
     }
 

@@ -30,6 +30,7 @@ Install Git and [uv](https://docs.astral.sh/uv/) with Python 3.10+. This example
 
 - Use an API base URL without `/search` or `/mcp`. Direct Tavily requires only `TAVILY_API_KEY`. Omit the URL and proxy flag to use `https://api.tavily.com`.
 - With `TAVILY_PROXY_MANAGER=true`, searches request `?no_cache=true` and usage goes through the native `tavily-usage` tool at `/mcp`. [Some proxy builds](https://github.com/xuncv/TavilyProxyManager/blob/672f3a0a6e0b45f50a695d7cf568b6fe7338d2ac/server/internal/services/cache_service.go#L128) omit dates and output options from their cache keys. Supporting versions skip cache reads but may still write cache entries and log requests. Repeated searches may cost more.
+- Optionally set `TAVILY_SEARCH_TIMEOUT` (1–30 seconds, default 15) for per-query search timeouts, and `TAVILY_MAX_CONCURRENCY` (1–5, default 5) to bound parallel batch search requests on rate-limited proxies.
 - Drop `GROK_*` and `FIRECRAWL_*`. Setting `TAVILY_ENABLED=false` disables all upstream operations. Both `grok-search` and `tavily-search` start the same stdio server.
 - Reconnect your MCP server and refresh client tools. For a pinned installation, replace the branch with a tested full commit SHA. To roll back, use `@codex/archive-grok-tavily-0.2.3`, restore the Grok configuration and reconnect.
 
@@ -58,7 +59,7 @@ Pass either `query` or `queries`. This example searches three topics concurrentl
 }
 ```
 
-Use 1–5 nonblank terms with shared options. The server trims whitespace and sends one separately metered Tavily request per distinct term. The batch waits for the slowest request, with a 30-second deadline per request. If your client already searches concurrently, batching mainly reduces MCP round trips.
+Use 1–5 nonblank terms with shared options. The server trims whitespace and sends one separately metered Tavily request per distinct term. The batch runs up to `TAVILY_MAX_CONCURRENCY` (default 5) requests in parallel and waits for the slowest request, with `TAVILY_SEARCH_TIMEOUT` (default 15 seconds, up to 30) per query. If your client already searches concurrently, batching mainly reduces MCP round trips.
 
 Batch responses list `results` and `failed_results` in input order within each list. Each success contains `query` and the single-search fields. Use its own `session_id` for `get_sources`. A search with no matches counts as a success. Each failure contains `query` and `error`. If every search fails, the tool signals an MCP error.
 
@@ -87,7 +88,7 @@ Raw content is restricted to matched sources. Precise queries reject `include_an
 
 ### Extraction and crawling
 
-Pass either `url` or `urls` to `web_fetch`. Batches and single requests with images, favicon or usage return structured results. Partial success preserves `results` and `failed_results`. If no usable body is returned, the tool signals an MCP error. Try `extract_depth=advanced` or `format=text` as needed. Filter support depends on the upstream. If extraction is blocked, label any cited search excerpt accordingly.
+Pass either `url` or `urls` to `web_fetch`. Batches accept 1–20 URLs (deduplicated automatically), and single requests with images, favicon or usage return structured results. Partial success preserves `results` and `failed_results`. If no usable body is returned, the tool signals an MCP error. Try `extract_depth=advanced` or `format=text` as needed. Filter support depends on the upstream. If extraction is blocked, label any cited search excerpt accordingly.
 
 Mapping and crawling default to depth 1, breadth 20 and external links disabled. Use `instructions`, `select_paths`, `exclude_paths`, `select_domains`, `exclude_domains` and `allow_external`. Paths and domains accept regex patterns. A 30-second deadline applies to upstream operations. Legacy `timeout` accepts 10–150 seconds and is capped at 30. Start with a low `limit` to control output size and cost.
 

@@ -21,7 +21,11 @@ def _timing(operation: str, status: str, start: float) -> None:
 
 @asynccontextmanager
 async def lifespan(server):
-    async with httpx.AsyncClient(timeout=DEADLINE, limits=httpx.Limits(keepalive_expiry=30)) as client:
+    async with httpx.AsyncClient(
+        timeout=DEADLINE,
+        follow_redirects=True,
+        limits=httpx.Limits(keepalive_expiry=30),
+    ) as client:
         yield {"http": client}
 
 
@@ -50,15 +54,24 @@ async def request(client: httpx.AsyncClient, operation: str, body: dict | None =
     if operation == "search" and config.proxy_manager:
         # TavilyProxyManager's cache key omits dates and several output options.
         url += "?no_cache=true"
+    payload = None if body is None else {key: value for key, value in body.items() if value is not None}
     start = time.monotonic()
+    deadline_at = start + timeout
     status = "cancelled"
     try:
-        if body is None:
-            call = client.get(url, headers=headers)
-        else:
-            payload = {key: value for key, value in body.items() if value is not None}
-            call = client.post(url, headers=headers, json=payload)
-        response = await asyncio.wait_for(call, timeout=timeout)
+        for attempt in range(2):
+            remaining = deadline_at - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            call = client.get(url, headers=headers) if payload is None else client.post(url, headers=headers, json=payload)
+            try:
+                response = await asyncio.wait_for(call, timeout=remaining)
+                break
+            except httpx.RemoteProtocolError:
+                # Retry once within the same deadline if a pooled keep-alive connection was closed by upstream.
+                if attempt == 0 and (deadline_at - time.monotonic()) > 0:
+                    continue
+                raise
         status = f"http_{response.status_code}"
     except (asyncio.TimeoutError, httpx.TimeoutException):
         status = "timeout"
@@ -86,6 +99,25 @@ async def request(client: httpx.AsyncClient, operation: str, body: dict | None =
     return data
 
 
+def _extract_mcp_usage(result) -> dict | None:
+    if getattr(result, "isError", False):
+        return None
+    structured = getattr(result, "structuredContent", None)
+    if isinstance(structured, dict):
+        return structured
+    for block in getattr(result, "content", None) or ():
+        text = getattr(block, "text", None)
+        if not isinstance(text, str) or not text.strip():
+            continue
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
 async def proxy_usage() -> dict:
     # Proxy versions differ in how they aggregate usage. Keep the upstream groups.
     from mcp import ClientSession
@@ -95,13 +127,12 @@ async def proxy_usage() -> dict:
     headers = config.headers()
 
     async def read_usage():
-        async with httpx.AsyncClient(headers=headers, timeout=DEADLINE) as client:
+        async with httpx.AsyncClient(headers=headers, timeout=DEADLINE, follow_redirects=True) as client:
             async with streamable_http_client(url, http_client=client) as (read, write, _):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     result = await session.call_tool("tavily-usage", {})
-                    if not result.isError:
-                        return result.structuredContent
+                    return _extract_mcp_usage(result)
 
     start = time.monotonic()
     status = "error"
@@ -109,6 +140,9 @@ async def proxy_usage() -> dict:
         data = await asyncio.wait_for(read_usage(), timeout=DEADLINE)
         if isinstance(data, dict):
             status = "ok"
+    except asyncio.TimeoutError:
+        status = "timeout"
+        raise ToolError(f"获取代理用量超时（{DEADLINE:g} 秒）") from None
     except Exception:
         raise ToolError("无法获取代理用量，请检查代理的 /mcp 和认证配置") from None
     finally:
