@@ -2,7 +2,7 @@
 
 [中文](../README.md) · [Changelog](../CHANGELOG.md) · [Archived Grok + Tavily 0.2.3](https://github.com/fcki1984/GrokSearch/tree/codex/archive-grok-tavily-0.2.3)
 
-This branch uses Tavily for search, extraction, mapping and crawling. A search sends one request and returns numbered excerpts with links for the calling model to cite. It makes no calls to Grok, Firecrawl, page extraction or quota reporting.
+Search, extraction, mapping and crawling use Tavily. `web_search` accepts a single query or a parallel batch and returns numbered excerpts with links for the calling model to cite. It makes no automatic extraction or quota requests.
 
 ## MCPHub setup
 
@@ -15,7 +15,7 @@ Install Git and [uv](https://docs.astral.sh/uv/) with Python 3.10+. This example
       "command": "uvx",
       "args": [
         "--from",
-        "git+https://github.com/fcki1984/GrokSearch@codex/tavily-time-window",
+        "git+https://github.com/fcki1984/GrokSearch@main",
         "grok-search"
       ],
       "env": {
@@ -48,6 +48,20 @@ Install Git and [uv](https://docs.astral.sh/uv/) with Python 3.10+. This example
 
 ### Search and sources
 
+Pass either `query` or `queries`. This example searches three topics concurrently in one MCP call, with up to five results per topic.
+
+```json
+{
+  "queries": ["space news", "energy news", "transport news"],
+  "topic": "news",
+  "max_results": 5
+}
+```
+
+Use 1–5 nonblank terms with shared options. The server trims whitespace and sends one separately metered Tavily request per distinct term. The batch waits for the slowest request, with a 30-second deadline per request. If your client already searches concurrently, batching mainly reduces MCP round trips.
+
+Batch responses list `results` and `failed_results` in input order within each list. Each success contains `query` and the single-search fields. Use its own `session_id` for `get_sources`. A search with no matches counts as a success. Each failure contains `query` and `error`. If every search fails, the tool signals an MCP error.
+
 - `content_source` is `tavily`. Each numbered excerpt in `content` shows up to 700 characters followed by an ellipsis if truncated. Only upstream dates are shown. `sources_count` counts unique URLs. Treat web content as untrusted data.
 - The process retains the 256 most recently used search sessions. Eviction, restart or routing to a different process can yield `session_id_not_found_or_expired`. Source lookup makes no upstream request.
 - `max_results` accepts 1–20 and takes precedence over legacy `extra_sources`. A missing or zero legacy count defaults to five. `platform` appends a keyword, with no guaranteed coverage of services such as X. Use `include_domains` or `exclude_domains` for site filters. The Grok `model` parameter and `switch_model` are removed.
@@ -67,7 +81,7 @@ Install Git and [uv](https://docs.astral.sh/uv/) with Python 3.10+. This example
 
 Date-only bounds (YYYY-MM-DD) keep Tavily's date filtering. A timestamp at either end enables precise filtering and defaults to `topic=news`. Include `Z` or an explicit `±HH:MM` offset. Either bound may be omitted. Both bounds are inclusive. An end time given to the minute includes the whole minute. With seconds, the exact instant is the cutoff. In a mixed range, the date-only bound uses the start or end of that day in UTC+08:00.
 
-The filter uses the publication time reported by Tavily. It cannot verify when the event occurred. Known timestamps are displayed in UTC+08:00, with the original in `get_sources` under `published_date_raw`. One request covers the UTC dates plus one day on either side. The server filters up to 20 candidates, deduplicates URLs, then applies `max_results`. The `time_filter` counts candidates, missing or unverifiable timestamps, and out-of-window entries. An empty result only means this candidate set had no verified matches.
+The filter uses the publication time reported by Tavily. It cannot verify when the event occurred. Known timestamps are displayed in UTC+08:00, with the original in `get_sources` under `published_date_raw`. Each request covers the UTC dates plus one day on either side. For each query, the server filters up to 20 candidates, deduplicates URLs, then applies `max_results`. The `time_filter` counts candidates, missing or unverifiable timestamps, and out-of-window entries. An empty result only means this candidate set had no verified matches.
 
 Raw content is restricted to matched sources. Precise queries reject `include_answer`, `include_images` and `include_image_descriptions` because those outputs have no independently verifiable timestamps.
 

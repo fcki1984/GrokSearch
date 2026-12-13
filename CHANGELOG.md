@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.2 - 2026-12-13
+
+- Add parallel `queries` to `web_search` for up to five terms. Keep the single `query` response unchanged. Each distinct term uses one Tavily request and has its own result limit and source session.
+- Preserve successful searches alongside `failed_results` on partial failure. Report an MCP tool error if every search fails.
+
 ## 0.3.1 - 2026-12-12
 
 - Accept offset-aware timestamps in `web_search` date bounds. Filter publication times before deduplication, source caching and raw content output. Report missing and out-of-window timestamps.

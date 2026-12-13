@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import signal
@@ -87,11 +88,12 @@ def _source_rows(results: list, window: PublicationWindow, limit: int) -> tuple[
 
 @mcp.tool
 async def web_search(
-    query: Annotated[str, Field(min_length=1)],
     ctx: Context,
+    query: str | None = None,
+    queries: Annotated[list[str] | None, Field(min_length=1, max_length=5)] = None,
     platform: Annotated[str, "Keyword appended to the query."] = "",
     extra_sources: Annotated[int, Field(ge=0, le=20, description="Legacy count if max_results is omitted.")] = 0,
-    max_results: Annotated[int | None, Field(ge=1, le=20, description="Defaults to 5.")] = None,
+    max_results: Annotated[int | None, Field(ge=1, le=20, description="Per query, default 5.")] = None,
     topic: Literal["general", "news", "finance"] | None = None,
     search_depth: SearchDepth | None = None,
     time_range: Literal["day", "week", "month", "year", "d", "w", "m", "y"] | None = None,
@@ -109,11 +111,13 @@ async def web_search(
     include_favicon: bool = False,
     include_usage: bool = False,
 ) -> dict:
-    """Search the web and return excerpts, URLs and a session_id.
+    """Search with query or parallel queries. Each returns excerpts, URLs and a session_id.
     Use time_range or start_date/end_date (YYYY-MM-DD or ISO timestamp with offset).
     Timestamps filter publication time, default to news and exclude answer/images. Country requires general."""
-    query = query.strip()
-    if not query:
+    if (query is None) == (queries is None):
+        raise ToolError("请提供 query 或 queries，两者只能选一个")
+    terms = list(dict.fromkeys(q.strip() for q in (queries if queries is not None else [query])))
+    if not all(terms):
         raise ToolError("搜索词不能为空")
     if time_range and (start_date is not None or end_date is not None):
         raise ToolError("请选择 time_range 或具体日期范围")
@@ -124,8 +128,7 @@ async def web_search(
     if country and topic != "general":
         raise ToolError("country 仅适用于 topic=general")
     limit = max_results if max_results is not None else (extra_sources or 5)
-    body = {
-        "query": f"{query} {platform.strip()}".strip(),
+    options = {
         "max_results": 20 if window.precise else limit,
         "topic": topic,
         "search_depth": search_depth or (None if auto_parameters else "basic"),
@@ -144,7 +147,32 @@ async def web_search(
         "include_favicon": include_favicon,
         "include_usage": include_usage,
     }
-    data = await request(ctx.lifespan_context["http"], "search", body)
+
+    async def search(term: str) -> dict:
+        body = {"query": f"{term} {platform.strip()}".strip(), **options}
+        data = await request(ctx.lifespan_context["http"], "search", body)
+        return await _search_result(data, window, limit, options)
+
+    if queries is None:
+        return await search(terms[0])
+
+    outcomes = await asyncio.gather(*(search(term) for term in terms), return_exceptions=True)
+    results, failed = [], []
+    for term, outcome in zip(terms, outcomes):
+        if isinstance(outcome, asyncio.CancelledError):
+            raise outcome
+        if isinstance(outcome, Exception):
+            reason = str(outcome) if isinstance(outcome, ToolError) else "搜索失败"
+            failed.append({"query": term, "error": reason})
+        else:
+            results.append({"query": term, **outcome})
+    if not results:
+        reasons = "；".join(f"[{i}] {item['error']}" for i, item in enumerate(failed, 1))
+        raise ToolError(f"批量搜索全部失败：{reasons}")
+    return {"results": results, "failed_results": failed}
+
+
+async def _search_result(data: dict, window: PublicationWindow, limit: int, options: dict) -> dict:
     sources, raw_content, counts = _source_rows(data["results"], window, limit)
     session_id = new_session_id()
     await _SOURCES_CACHE.set(session_id, sources)
@@ -165,10 +193,10 @@ async def web_search(
         result["time_filter"] = counts
         if not sources:
             result["content"] = "No candidate had a verified publication time in this window."
-    if include_raw_content:
+    if options["include_raw_content"]:
         result["raw_content"] = raw_content
     for field in ("answer", "images", "usage"):
-        if body["include_" + field] and data.get(field) is not None:
+        if options["include_" + field] and data.get(field) is not None:
             result[field] = data[field]
     return result
 

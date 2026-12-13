@@ -1,5 +1,6 @@
 import asyncio
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -67,7 +68,9 @@ async def test_mcp_surface_and_redacted_config(client, upstream):
     tools = {t.name: t.inputSchema for t in await client.list_tools()}
     assert set(tools) == {"web_search", "web_fetch", "web_map", "web_crawl", "get_usage",
                           "get_sources", "toggle_builtin_tools", "get_config_info"}
-    assert tools["web_search"]["required"] == ["query"]
+    search = tools["web_search"]
+    assert not search.get("required")
+    assert {"query", "queries"} <= search["properties"].keys()
     assert "model" not in tools["web_search"]["properties"]
     assert "urls" in tools["web_fetch"]["properties"]
     info = await call(client, "get_config_info")
@@ -102,6 +105,116 @@ async def test_search_once_and_retrieve_all_numbered_sources(client, upstream, a
     assert (body["max_results"], body["search_depth"]) == (expected, "basic")
     assert not body["include_answer"] and not body["include_raw_content"]
     assert None not in body.values()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("args", [
+    {}, {"query": "one", "queries": ["two"]}, {"queries": []}, {"queries": ["one", " "]},
+    {"queries": ["a"] * 6}, {"queries": ["a", "b"], "topic": "news", "country": "china"},
+])
+async def test_bad_batch_is_rejected_before_upstream(client, upstream, args):
+    await error(client, "web_search", **args)
+    assert not upstream[0]
+
+
+@pytest.mark.asyncio
+async def test_parallel_search_deduplicates_and_preserves_input_order(client, monkeypatch):
+    started, finished = [], []
+    all_started = asyncio.Event()
+
+    async def send(self, request):
+        body = json.loads(request.content)
+        term = body["query"]
+        started.append(term)
+        assert body["topic"] == "news" and body["max_results"] == 1
+        assert body["include_usage"] and request.url.path == "/base/search"
+        if len(started) == 3:
+            all_started.set()
+        else:
+            await asyncio.wait_for(all_started.wait(), timeout=2)
+        finished.append(term)
+        return httpx.Response(200, json={"results": [{"url": A, "title": term}, {"url": B, "title": "extra"}],
+                                         "usage": {"credits": 1}})
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    batch = await call(client, "web_search", queries=[" one ", "two", "one", "three"],
+                       topic="news", platform="forum", max_results=1, include_usage=True)
+    results = batch["results"]
+    assert len(started) == 3 and finished[0] == started[-1]
+    assert not batch["failed_results"] and [r["query"] for r in results] == ["one", "two", "three"]
+    assert len({r["session_id"] for r in results}) == 3
+    for item in results:
+        assert item["sources_count"] == 1 and item["usage"] == {"credits": 1}
+        assert item["content"] == f"[1] {item['query']} forum\n{A}"
+        saved = await call(client, "get_sources", session_id=item["session_id"])
+        assert saved["sources"][0]["title"] == item["query"] + " forum"
+
+
+@pytest.mark.asyncio
+async def test_single_term_in_queries_keeps_batch_shape(client, upstream):
+    calls, replies = upstream
+    replies.append({"results": []})
+    batch = await call(client, "web_search", queries=["one"])
+    assert batch["failed_results"] == [] and [r["query"] for r in batch["results"]] == ["one"]
+    assert len(calls) == 1 and calls[0][2]["max_results"] == 5
+
+
+@pytest.mark.asyncio
+async def test_cancelling_batch_stops_all_inflight_searches(monkeypatch):
+    started, stopped = set(), set()
+    ready = asyncio.Event()
+
+    async def hang(client, operation, body):
+        started.add(body["query"])
+        if len(started) == 3:
+            ready.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.add(body["query"])
+
+    monkeypatch.setattr(server, "request", hang)
+    ctx = SimpleNamespace(lifespan_context={"http": None})
+    task = asyncio.create_task(server.web_search(ctx=ctx, queries=["a", "b", "c"]))
+    try:
+        await asyncio.wait_for(ready.wait(), timeout=2)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert stopped == {"a", "b", "c"}
+
+
+@pytest.mark.asyncio
+async def test_batch_keeps_filtered_results_empty_hits_and_safe_errors(client, upstream):
+    calls, replies = upstream
+    replies.extend([
+        {"results": [{"url": A, "title": "no time", "raw_content": "excluded"},
+                     {"url": B, "title": "hit", "raw_content": "match", "published_date": "2026-01-02T03:00Z"}]},
+        httpx.Response(429, text="secret"),
+        {"results": []},
+        httpx.ReadTimeout("secret"),
+        {"results": [{"url": "secret"}]},
+    ])
+    batch = await call(client, "web_search", queries=["hit", "busy", "none", "slow", "invalid"],
+                       start_date="2026-01-02T01:00Z", include_raw_content=True)
+    assert len(calls) == 5 and all(c[2]["max_results"] == 20 for c in calls)
+    hit, empty = batch["results"]
+    assert hit["query"] == "hit" and hit["time_filter"]["missing_timestamp"] == 1
+    assert hit["raw_content"] == {B: "match"}
+    assert empty["query"] == "none" and empty["sources_count"] == 0
+    failed = batch["failed_results"]
+    assert [r["query"] for r in failed] == ["busy", "slow", "invalid"]
+    assert "429" in failed[0]["error"] and "超时" in failed[1]["error"] and "网页来源" in failed[2]["error"]
+    assert "secret" not in str(batch) and "excluded" not in str(batch)
+
+
+@pytest.mark.asyncio
+async def test_all_failed_searches_raise_sanitized_tool_error(client, upstream):
+    upstream[1].extend([httpx.Response(401, text="secret"), httpx.ReadTimeout("secret")])
+    message = await error(client, "web_search", queries=["private1", "private2"])
+    assert "401" in message and "超时" in message
+    assert "secret" not in message and "private" not in message
 
 
 @pytest.mark.asyncio
