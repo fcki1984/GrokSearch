@@ -1,7 +1,10 @@
 import asyncio
+import copy
+import hashlib
 import json
 import sys
 import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 
 import httpx
@@ -10,6 +13,46 @@ from fastmcp.exceptions import ToolError
 from ..config import config
 
 DEADLINE = 30.0
+_CACHEABLE_OPERATIONS = frozenset({"search", "extract"})
+
+
+class ResponseCache:
+    """In-process LRU + TTL cache keyed by full canonical request parameters."""
+
+    def __init__(self, max_size: int = 128):
+        self._max_size = max_size
+        self._entries: OrderedDict[str, tuple[float, dict]] = OrderedDict()
+
+    def get(self, key: str) -> dict | None:
+        item = self._entries.get(key)
+        if item is None:
+            return None
+        expires_at, data = item
+        if time.monotonic() >= expires_at:
+            self._entries.pop(key, None)
+            return None
+        self._entries.move_to_end(key)
+        return copy.deepcopy(data)
+
+    def set(self, key: str, data: dict, ttl: float) -> None:
+        if ttl <= 0:
+            return
+        self._entries[key] = (time.monotonic() + ttl, copy.deepcopy(data))
+        self._entries.move_to_end(key)
+        while len(self._entries) > self._max_size:
+            self._entries.popitem(last=False)
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+
+_RESPONSE_CACHE = ResponseCache(max_size=128)
+
+
+def _cache_key(operation: str, base_url: str, api_key: str, payload: dict) -> str:
+    key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return f"{operation}|{base_url}|{key_hash}|{canonical}"
 
 
 def _timing(operation: str, status: str, start: float) -> None:
@@ -24,7 +67,7 @@ async def lifespan(server):
     async with httpx.AsyncClient(
         timeout=DEADLINE,
         follow_redirects=True,
-        limits=httpx.Limits(keepalive_expiry=30),
+        limits=httpx.Limits(keepalive_expiry=90),
     ) as client:
         yield {"http": client}
 
@@ -49,13 +92,21 @@ def failure_reason(value) -> str:
 
 async def request(client: httpx.AsyncClient, operation: str, body: dict | None = None,
                   *, timeout: float = DEADLINE) -> dict:
-    url = f"{config.tavily_api_url}/{operation}"
+    base_url = config.tavily_api_url
+    url = f"{base_url}/{operation}"
     headers = config.headers()
     if operation == "search" and config.proxy_manager:
         # TavilyProxyManager's cache key omits dates and several output options.
         url += "?no_cache=true"
     payload = None if body is None else {key: value for key, value in body.items() if value is not None}
+    ttl = config.cache_ttl if (operation in _CACHEABLE_OPERATIONS and payload is not None) else 0.0
+    cache_key = _cache_key(operation, base_url, config.tavily_api_key, payload) if ttl > 0 else None
     start = time.monotonic()
+    if cache_key is not None:
+        cached = _RESPONSE_CACHE.get(cache_key)
+        if cached is not None:
+            _timing(operation, "cache_hit", start)
+            return cached
     deadline_at = start + timeout
     status = "cancelled"
     try:
@@ -96,6 +147,8 @@ async def request(client: httpx.AsyncClient, operation: str, body: dict | None =
         raise ToolError(f"Tavily {operation}：{failure_reason(data['error'])}")
     if operation != "usage" and not isinstance(data.get("results"), list):
         raise ToolError(f"Tavily {operation} 响应缺少有效的 results 数组")
+    if cache_key is not None:
+        _RESPONSE_CACHE.set(cache_key, data, ttl)
     return data
 
 

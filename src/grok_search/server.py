@@ -30,6 +30,7 @@ SearchDepth = Literal["basic", "fast", "ultra-fast", "advanced"]
 Limit = Annotated[int, Field(ge=1, le=500)]
 Timeout = Annotated[int, Field(ge=10, le=150)]
 MaxDepth = Annotated[int, Field(ge=1, le=5)]
+FetchMaxChars = Annotated[int | None, Field(ge=500, le=200000, description="Max characters per page body.")]
 
 
 def _text(value) -> str:
@@ -47,7 +48,13 @@ def _valid_url(value: str) -> bool:
         return False
 
 
-def _source_rows(results: list, window: PublicationWindow, limit: int) -> tuple[list[dict], dict, dict]:
+def _source_rows(
+    results: list,
+    window: PublicationWindow,
+    limit: int,
+    *,
+    seen_urls: set[str] | None = None,
+) -> tuple[list[dict], dict, dict, int]:
     rows = []
     raw_content = {}
     counts = {"candidates": len(results), "missing_timestamp": 0, "outside_window": 0}
@@ -82,8 +89,25 @@ def _source_rows(results: list, window: PublicationWindow, limit: int) -> tuple[
         rows.append(row)
     if results and not rows and not (counts["missing_timestamp"] or counts["outside_window"]):
         raise ToolError("Tavily search 返回了结果，但没有可用的网页来源")
-    sources = merge_sources(rows)[:limit]
-    return sources, {s["url"]: raw_content[s["url"]] for s in sources if s["url"] in raw_content}, counts
+    merged = merge_sources(rows)
+    duplicate_skipped = 0
+    if seen_urls is not None:
+        fresh = []
+        for row in merged:
+            if row["url"] in seen_urls:
+                duplicate_skipped += 1
+            else:
+                fresh.append(row)
+        sources = fresh[:limit]
+        seen_urls.update(s["url"] for s in sources)
+    else:
+        sources = merged[:limit]
+    return (
+        sources,
+        {s["url"]: raw_content[s["url"]] for s in sources if s["url"] in raw_content},
+        counts,
+        duplicate_skipped,
+    )
 
 
 @mcp.tool
@@ -91,6 +115,7 @@ async def web_search(
     ctx: Context,
     query: str | None = None,
     queries: Annotated[list[str] | None, Field(min_length=1, max_length=5)] = None,
+    deduplicate: Annotated[bool, "In batch queries, skip URLs already returned by earlier queries."] = True,
     platform: Annotated[str, "Keyword appended to the query."] = "",
     extra_sources: Annotated[int, Field(ge=0, le=20, description="Legacy count if max_results is omitted.")] = 0,
     max_results: Annotated[int | None, Field(ge=1, le=20, description="Per query, default 5.")] = None,
@@ -112,6 +137,7 @@ async def web_search(
     include_usage: bool = False,
 ) -> dict:
     """Search with query or parallel queries. Each returns excerpts, URLs and a session_id.
+    Batch queries deduplicate repeated URLs across terms by default (set deduplicate=False to keep all).
     Use time_range or start_date/end_date (YYYY-MM-DD or ISO timestamp with offset).
     Timestamps filter publication time, default to news and exclude answer/images. Country requires general."""
     if (query is None) == (queries is None):
@@ -132,6 +158,7 @@ async def web_search(
         raise ToolError("chunks_per_source 仅适用于 search_depth=advanced")
     search_timeout = config.search_timeout
     max_concurrency = config.max_concurrency
+    _ = config.cache_ttl
     limit = max_results if max_results is not None else (extra_sources or 5)
     options = {
         "max_results": 20 if window.precise else limit,
@@ -153,38 +180,53 @@ async def web_search(
         "include_usage": include_usage,
     }
 
-    async def search(term: str) -> dict:
+    async def fetch(term: str) -> dict:
         body = {"query": f"{term} {platform.strip()}".strip(), **options}
-        data = await request(ctx.lifespan_context["http"], "search", body, timeout=search_timeout)
-        return await _search_result(data, window, limit, options)
+        return await request(ctx.lifespan_context["http"], "search", body, timeout=search_timeout)
 
     if queries is None:
-        return await search(terms[0])
+        data = await fetch(terms[0])
+        return await _search_result(data, window, limit, options)
 
     semaphore = asyncio.Semaphore(max_concurrency)
 
-    async def bounded_search(term: str) -> dict:
+    async def bounded_fetch(term: str) -> dict:
         async with semaphore:
-            return await search(term)
+            return await fetch(term)
 
-    outcomes = await asyncio.gather(*(bounded_search(term) for term in terms), return_exceptions=True)
+    outcomes = await asyncio.gather(*(bounded_fetch(term) for term in terms), return_exceptions=True)
     results, failed = [], []
+    seen_urls: set[str] | None = set() if deduplicate else None
     for term, outcome in zip(terms, outcomes):
         if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
             raise outcome
         if isinstance(outcome, Exception):
             reason = str(outcome) if isinstance(outcome, ToolError) else "搜索失败"
             failed.append({"query": term, "error": reason})
+            continue
+        try:
+            rendered = await _search_result(outcome, window, limit, options, seen_urls=seen_urls)
+        except ToolError as exc:
+            failed.append({"query": term, "error": str(exc)})
         else:
-            results.append({"query": term, **outcome})
+            results.append({"query": term, **rendered})
     if not results:
         reasons = "；".join(f"[{i}] {item['error']}" for i, item in enumerate(failed, 1))
         raise ToolError(f"批量搜索全部失败：{reasons}")
     return {"results": results, "failed_results": failed}
 
 
-async def _search_result(data: dict, window: PublicationWindow, limit: int, options: dict) -> dict:
-    sources, raw_content, counts = _source_rows(data["results"], window, limit)
+async def _search_result(
+    data: dict,
+    window: PublicationWindow,
+    limit: int,
+    options: dict,
+    *,
+    seen_urls: set[str] | None = None,
+) -> dict:
+    sources, raw_content, counts, duplicate_skipped = _source_rows(
+        data["results"], window, limit, seen_urls=seen_urls
+    )
     session_id = new_session_id()
     await _SOURCES_CACHE.set(session_id, sources)
     sections = []
@@ -194,15 +236,22 @@ async def _search_result(data: dict, window: PublicationWindow, limit: int, opti
         if len(snippet) > 700:
             snippet = snippet[:700] + "…"
         sections.append(f"[{index}] {row['title']}{published}\n{row['url']}\n{snippet}".rstrip())
+    empty_message = (
+        "All matching URLs were already included in earlier queries in this batch."
+        if duplicate_skipped
+        else "No matching sources found."
+    )
     result = {
         "session_id": session_id,
-        "content": "\n\n".join(sections) or "No matching sources found.",
+        "content": "\n\n".join(sections) or empty_message,
         "sources_count": len(sources),
         "content_source": "tavily",
     }
+    if duplicate_skipped:
+        result["duplicate_urls_skipped"] = duplicate_skipped
     if window.precise:
         result["time_filter"] = counts
-        if not sources:
+        if not sources and not duplicate_skipped:
             result["content"] = "No candidate had a verified publication time in this window."
     if options["include_raw_content"]:
         result["raw_content"] = raw_content
@@ -262,6 +311,17 @@ def _pages(data: dict) -> tuple[list[dict], list[dict]]:
     return pages, failed
 
 
+def _truncate_pages(pages: list[dict], max_chars: int) -> None:
+    if max_chars <= 0:
+        return
+    for page in pages:
+        text = page.get("raw_content", "")
+        if len(text) > max_chars:
+            page["original_length"] = len(text)
+            page["truncated"] = True
+            page["raw_content"] = text[:max_chars] + "…"
+
+
 @mcp.tool(output_schema=None)
 async def web_fetch(
     ctx: Context,
@@ -269,6 +329,7 @@ async def web_fetch(
     urls: Annotated[list[str] | None, Field(min_length=1, max_length=20)] = None,
     extract_depth: Depth = "basic",
     format: PageFormat = "markdown",
+    max_chars: FetchMaxChars = None,
     include_images: bool = False,
     include_image_descriptions: bool = False,
     include_favicon: bool = False,
@@ -277,12 +338,15 @@ async def web_fetch(
     exclude_domains: list[str] | None = None,
     country: str | None = None,
 ) -> str | dict:
-    """Extract page text from either url or urls. Batches and metadata requests return results and failed_results."""
+    """Extract page text from either url or urls. Batches and metadata requests return results and failed_results.
+    Long pages are truncated to max_chars (default TAVILY_FETCH_MAX_CHARS=30000)."""
     if (url is None) == (urls is None):
         raise ToolError("请提供 url 或 urls，两者只能选一个")
     targets = list(dict.fromkeys(target.strip() for target in (urls if urls is not None else [url])))
     if not all(_valid_url(target) for target in targets):
         raise ToolError("请提供有效的 HTTP(S) 网页地址")
+    char_limit = max_chars if max_chars is not None else config.fetch_max_chars
+    _ = config.cache_ttl
     body = {
         "urls": targets,
         "extract_depth": extract_depth,
@@ -301,7 +365,14 @@ async def web_fetch(
         reason = failed[0]["error"] if failed else "未返回正文"
         raise ToolError(f"Tavily extract 提取失败（{len(targets)} 个网址）：{reason}")
     if url is not None and not (body["include_images"] or include_favicon or include_usage):
-        return pages[0]["raw_content"]
+        body_text = pages[0]["raw_content"]
+        if char_limit > 0 and len(body_text) > char_limit:
+            return (
+                f"{body_text[:char_limit]}\n\n"
+                f"[内容已截断：显示前 {char_limit} / 共 {len(body_text)} 字符；如需更多内容请增大 max_chars]"
+            )
+        return body_text
+    _truncate_pages(pages, char_limit)
     result = {"results": pages, "failed_results": failed}
     if include_usage and "usage" in data:
         result["usage"] = data["usage"]
@@ -309,7 +380,7 @@ async def web_fetch(
 
 
 async def _site_request(ctx: Context, operation: str, *, url: str, instructions: str,
-                        timeout: int, **options) -> dict:
+                        timeout: int, max_chars: int = 0, **options) -> dict:
     cleaned_url = url.strip()
     if not _valid_url(cleaned_url):
         raise ToolError("请提供有效的 HTTP(S) 网站地址")
@@ -326,6 +397,7 @@ async def _site_request(ctx: Context, operation: str, *, url: str, instructions:
         pages, failed = _pages(data)
         if not pages and (data["results"] or failed):
             raise ToolError("Tavily crawl 未返回可用正文")
+        _truncate_pages(pages, max_chars)
         result["results"] = pages
         result["failed_results"] = failed
     for field in ("usage", "images", "favicon"):
@@ -376,16 +448,18 @@ async def web_crawl(
     include_images: bool = False,
     extract_depth: Depth = "basic",
     format: PageFormat = "markdown",
+    max_chars: FetchMaxChars = None,
     include_favicon: bool = False,
     include_usage: bool = False,
 ) -> dict:
     """Crawl a site and extract page text. Path and domain filters accept regex. Timeout is capped at 30s."""
+    char_limit = max_chars if max_chars is not None else config.fetch_max_chars
     return await _site_request(
-        ctx, "crawl", url=url, instructions=instructions, timeout=timeout, max_depth=max_depth,
-        max_breadth=max_breadth, limit=limit, select_paths=select_paths, select_domains=select_domains,
-        exclude_paths=exclude_paths, exclude_domains=exclude_domains, allow_external=allow_external,
-        include_images=include_images, extract_depth=extract_depth, format=format,
-        include_favicon=include_favicon, include_usage=include_usage,
+        ctx, "crawl", url=url, instructions=instructions, timeout=timeout, max_chars=char_limit,
+        max_depth=max_depth, max_breadth=max_breadth, limit=limit, select_paths=select_paths,
+        select_domains=select_domains, exclude_paths=exclude_paths, exclude_domains=exclude_domains,
+        allow_external=allow_external, include_images=include_images, extract_depth=extract_depth,
+        format=format, include_favicon=include_favicon, include_usage=include_usage,
     )
 
 
@@ -425,6 +499,8 @@ async def get_config_info() -> dict:
         "timing_logs": config.debug,
         "search_timeout_seconds": config.search_timeout,
         "max_concurrency": config.max_concurrency,
+        "cache_ttl_seconds": config.cache_ttl,
+        "fetch_max_chars": config.fetch_max_chars,
         "deadline_seconds": DEADLINE,
     }
 

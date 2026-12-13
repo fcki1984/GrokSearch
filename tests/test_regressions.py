@@ -23,8 +23,10 @@ def upstream(monkeypatch):
     monkeypatch.setenv("TAVILY_ENABLED", "true")
     monkeypatch.setenv("TAVILY_PROXY_MANAGER", "false")
     monkeypatch.setenv("TAVILY_DEBUG", "false")
+    monkeypatch.setenv("TAVILY_CACHE_TTL", "0")
     monkeypatch.delenv("TAVILY_SEARCH_TIMEOUT", raising=False)
     monkeypatch.delenv("TAVILY_MAX_CONCURRENCY", raising=False)
+    monkeypatch.delenv("TAVILY_FETCH_MAX_CHARS", raising=False)
     monkeypatch.setenv("GROK_API_URL", "https://unused.invalid")
     monkeypatch.setenv("GROK_API_KEY", "unused")
     monkeypatch.setenv("FIRECRAWL_API_KEY", "unused")
@@ -45,6 +47,7 @@ def upstream(monkeypatch):
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
     monkeypatch.setattr(server, "_SOURCES_CACHE", SourcesCache(256))
+    tavily._RESPONSE_CACHE.clear()
     yield calls, responses
     assert not responses
 
@@ -81,6 +84,7 @@ async def test_mcp_surface_and_redacted_config(client, upstream):
     info = await call(client, "get_config_info")
     assert info["provider"] == "tavily" and info["key_configured"]
     assert info["search_timeout_seconds"] == 15.0 and info["max_concurrency"] == 5
+    assert info["cache_ttl_seconds"] == 0.0 and info["fetch_max_chars"] == 30000
     assert "credential" not in str(info) and "api.example" not in str(info)
     assert upstream[0] == []
 
@@ -144,7 +148,7 @@ async def test_parallel_search_deduplicates_and_preserves_input_order(client, mo
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
     batch = await call(client, "web_search", queries=[" one ", "two", "one", "three"],
-                       topic="news", platform="forum", max_results=1, include_usage=True)
+                       deduplicate=False, topic="news", platform="forum", max_results=1, include_usage=True)
     results = batch["results"]
     assert len(started) == 3 and finished[0] == started[-1]
     assert not batch["failed_results"] and [r["query"] for r in results] == ["one", "two", "three"]
@@ -615,6 +619,9 @@ async def test_max_concurrency_and_search_timeout_config(client, monkeypatch):
     ("TAVILY_MAX_CONCURRENCY", "0"),
     ("TAVILY_MAX_CONCURRENCY", "6"),
     ("TAVILY_MAX_CONCURRENCY", "abc"),
+    ("TAVILY_CACHE_TTL", "-1"),
+    ("TAVILY_CACHE_TTL", "3601"),
+    ("TAVILY_CACHE_TTL", "abc"),
 ])
 async def test_invalid_tuning_env_rejected_locally(client, upstream, monkeypatch, key, value):
     monkeypatch.setenv(key, value)
@@ -654,3 +661,109 @@ async def test_publication_timestamps_support_nanoseconds_lowercase_z_and_compac
     saved = await call(client, "get_sources", session_id=result["session_id"])
     assert saved["sources"][0]["published_date"] == "2026-12-12T11:00:00.123456+08:00"
     assert saved["sources"][1]["published_date"] == "2026-12-12T11:30:00+08:00"
+
+
+@pytest.mark.asyncio
+async def test_batch_search_deduplicates_urls_across_queries(client, upstream):
+    _, replies = upstream
+    c_url = "https://c.example/article"
+    replies.extend([
+        {"results": [{"url": A, "title": "First A", "raw_content": "body A"}]},
+        {"results": [{"url": A, "title": "Dup A", "raw_content": "body A"},
+                     {"url": B, "title": "Unique B", "raw_content": "body B"},
+                     {"url": c_url, "title": "Extra C", "raw_content": "body C"}]},
+        {"results": [{"url": A, "title": "Only Dup A"}, {"url": B, "title": "Only Dup B"}]},
+    ])
+    batch = await call(client, "web_search", queries=["q1", "q2", "q3"],
+                       max_results=1, include_raw_content=True)
+    r1, r2, r3 = batch["results"]
+    assert r1["sources_count"] == 1 and "duplicate_urls_skipped" not in r1
+    assert r1["raw_content"] == {A: "body A"}
+    assert r2["sources_count"] == 1 and r2["duplicate_urls_skipped"] == 1
+    assert B in r2["content"] and A not in r2["content"]
+    assert r2["raw_content"] == {B: "body B"}
+    assert r3["sources_count"] == 0 and r3["duplicate_urls_skipped"] == 2
+    assert "earlier queries" in r3["content"]
+    assert r3["raw_content"] == {}
+
+
+@pytest.mark.asyncio
+async def test_web_fetch_and_crawl_max_chars_truncation(client, upstream, monkeypatch):
+    long_body = "x" * 1200
+    upstream[1].extend([
+        {"results": [{"url": A, "raw_content": long_body, "title": "Long"}]},
+        {"results": [{"url": A, "raw_content": long_body, "title": "Long"}]},
+        {"results": [{"url": A, "raw_content": long_body, "title": "Long"}]},
+        {"results": [{"url": A, "raw_content": long_body, "title": "Long"}]},
+    ])
+    single = await client.call_tool("web_fetch", {"url": A, "max_chars": 500})
+    single_text = single.content[0].text
+    assert single_text.startswith("x" * 500)
+    assert "显示前 500 / 共 1200 字符" in single_text
+
+    batch = await call(client, "web_fetch", urls=[A], max_chars=500)
+    page = batch["results"][0]
+    assert page["truncated"] is True and page["original_length"] == 1200
+    assert page["raw_content"] == "x" * 500 + "…"
+
+    crawled = await call(client, "web_crawl", url=A, max_chars=500)
+    assert crawled["results"][0]["truncated"] is True and crawled["results"][0]["original_length"] == 1200
+
+    monkeypatch.setenv("TAVILY_FETCH_MAX_CHARS", "0")
+    unlimited = await client.call_tool("web_fetch", {"url": A})
+    assert unlimited.content[0].text == long_body
+
+    monkeypatch.setenv("TAVILY_FETCH_MAX_CHARS", "100")
+    assert "TAVILY_FETCH_MAX_CHARS" in await error(client, "web_fetch", url=A)
+
+
+@pytest.mark.asyncio
+async def test_local_response_cache_key_isolation_ttl_and_debug_log(client, upstream, monkeypatch, capsys):
+    monkeypatch.setenv("TAVILY_CACHE_TTL", "60")
+    monkeypatch.setenv("TAVILY_DEBUG", "true")
+    calls, replies = upstream
+    replies.extend([
+        {"results": [{"url": A, "title": "Day 1"}]},
+        {"results": [{"url": B, "title": "Day 2"}]},
+        {"results": [{"url": A, "raw_content": "# Cached body"}]},
+        httpx.Response(500, text="server error"),
+        {"results": [{"url": A, "title": "Recovered"}]},
+    ])
+    r1 = await call(client, "web_search", query="topic", start_date="2026-01-01")
+    r2 = await call(client, "web_search", query="topic", start_date="2026-01-01")
+    assert len(calls) == 1
+    assert r1["content"] == r2["content"] and r1["session_id"] != r2["session_id"]
+    err_log = capsys.readouterr().err
+    assert "operation=search status=cache_hit elapsed_ms=" in err_log
+    assert "topic" not in err_log and "credential" not in err_log
+
+    # Different start_date must NOT collide with cached key
+    r3 = await call(client, "web_search", query="topic", start_date="2026-01-02")
+    assert len(calls) == 2 and B in r3["content"]
+
+    # web_fetch caching
+    f1 = await client.call_tool("web_fetch", {"url": A})
+    f2 = await client.call_tool("web_fetch", {"url": A})
+    assert f1.content[0].text == f2.content[0].text == "# Cached body"
+    assert len(calls) == 3
+
+    # Upstream errors must never be cached
+    await error(client, "web_search", query="flaky")
+    recovered = await call(client, "web_search", query="flaky")
+    assert recovered["sources_count"] == 1 and len(calls) == 5
+
+
+def test_response_cache_ttl_and_lru_eviction(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(tavily.time, "monotonic", lambda: now[0])
+    cache = tavily.ResponseCache(max_size=2)
+    cache.set("k1", {"results": [{"v": 1}]}, ttl=10.0)
+    cache.set("k2", {"results": [{"v": 2}]}, ttl=10.0)
+    hit = cache.get("k1")
+    assert hit == {"results": [{"v": 1}]}
+    hit["results"][0]["v"] = 999  # mutation must not corrupt cached copy
+    assert cache.get("k1") == {"results": [{"v": 1}]}
+    cache.set("k3", {"results": [{"v": 3}]}, ttl=10.0)
+    assert cache.get("k2") is None  # LRU evicted
+    now[0] = 111.0
+    assert cache.get("k1") is None  # TTL expired

@@ -7,6 +7,10 @@ from fastmcp.exceptions import ToolError
 DEFAULT_SEARCH_TIMEOUT = 15.0
 MAX_DEADLINE = 30.0
 DEFAULT_MAX_CONCURRENCY = 5
+DEFAULT_CACHE_TTL = 60.0
+MAX_CACHE_TTL = 3600.0
+DEFAULT_FETCH_MAX_CHARS = 30000
+MAX_FETCH_CHARS = 200000
 
 
 def _enabled(name: str, default: str = "false") -> bool:
@@ -63,6 +67,32 @@ class Config:
             raise ToolError("TAVILY_MAX_CONCURRENCY 必须是 1 到 5 之间的整数") from None
         if not (1 <= value <= DEFAULT_MAX_CONCURRENCY):
             raise ToolError("TAVILY_MAX_CONCURRENCY 必须是 1 到 5 之间的整数")
+        return value
+
+    @property
+    def cache_ttl(self) -> float:
+        raw = os.getenv("TAVILY_CACHE_TTL", "").strip()
+        if not raw:
+            return DEFAULT_CACHE_TTL
+        try:
+            value = float(raw)
+        except ValueError:
+            raise ToolError("TAVILY_CACHE_TTL 必须是 0 到 3600 之间的秒数") from None
+        if not math.isfinite(value) or not (0.0 <= value <= MAX_CACHE_TTL):
+            raise ToolError("TAVILY_CACHE_TTL 必须是 0 到 3600 之间的秒数")
+        return value
+
+    @property
+    def fetch_max_chars(self) -> int:
+        raw = os.getenv("TAVILY_FETCH_MAX_CHARS", "").strip()
+        if not raw:
+            return DEFAULT_FETCH_MAX_CHARS
+        try:
+            value = int(raw)
+        except ValueError:
+            raise ToolError("TAVILY_FETCH_MAX_CHARS 必须是 0 或 500 到 200000 之间的整数") from None
+        if value != 0 and not (500 <= value <= MAX_FETCH_CHARS):
+            raise ToolError("TAVILY_FETCH_MAX_CHARS 必须是 0 或 500 到 200000 之间的整数")
         return value
 
     @property

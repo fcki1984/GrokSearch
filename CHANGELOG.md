@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.4 - 2026-12-13
+
+- Add cross-query URL deduplication to batched `web_search` (`deduplicate=true` by default, reporting `duplicate_urls_skipped` when repeated URLs are omitted).
+- Add page body length protection via `max_chars` on `web_fetch` and `web_crawl` (default `TAVILY_FETCH_MAX_CHARS=30000`, `0` disables), clearly marking truncated responses with original lengths.
+- Add an in-process LRU + TTL response cache (`TAVILY_CACHE_TTL`, 0–3600s, default 60s) keyed by complete normalized request parameters for `search` and `extract`, avoiding proxy cache-key collisions while cutting repeat latency and credit usage.
+- Increase HTTP keep-alive expiry from 30s to 90s and expose `cache_ttl_seconds` and `fetch_max_chars` in `get_config_info`.
+
 ## 0.3.3 - 2026-12-13
 
 - Enable HTTP redirects (`follow_redirects=True`) on Tavily clients and retry once within the same deadline when a pooled keep-alive connection hits `RemoteProtocolError`.
