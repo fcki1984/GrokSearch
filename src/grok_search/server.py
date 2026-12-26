@@ -311,15 +311,112 @@ def _pages(data: dict) -> tuple[list[dict], list[dict]]:
     return pages, failed
 
 
-def _truncate_pages(pages: list[dict], max_chars: int) -> None:
+def _json_len(value) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+
+
+def _json_str_len(text: str) -> int:
+    return len(json.dumps(text, ensure_ascii=False)) - 2
+
+
+def _slice_to_json_budget(text: str, max_json_chars: int) -> str:
+    if max_json_chars <= 0:
+        return ""
+    if _json_str_len(text) <= max_json_chars:
+        return text
+    if max_json_chars == 1:
+        return "…"
+    lo, hi = 0, min(len(text), max_json_chars - 1)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _json_str_len(text[:mid]) + 1 <= max_json_chars:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo] + "…"
+
+
+def _water_fill(needs: list[int], budget: int) -> list[int]:
+    alloc = [0] * len(needs)
+    remaining = list(range(len(needs)))
+    left = max(0, budget)
+    while remaining and left > 0:
+        share = left // len(remaining)
+        if share == 0:
+            for idx in remaining[:left]:
+                alloc[idx] += 1
+            break
+        next_remaining = []
+        progressed = False
+        for idx in remaining:
+            need = needs[idx] - alloc[idx]
+            if need <= share:
+                alloc[idx] += need
+                left -= need
+                progressed = True
+            else:
+                alloc[idx] += share
+                left -= share
+                next_remaining.append(idx)
+        remaining = next_remaining
+        if not progressed:
+            for idx in remaining[:left]:
+                alloc[idx] += 1
+            break
+    return alloc
+
+
+def _truncate_pages(pages: list[dict], max_chars: int) -> list[int]:
+    orig_lengths = [len(page.get("raw_content", "")) for page in pages]
     if max_chars <= 0:
-        return
-    for page in pages:
+        return orig_lengths
+    for page, orig_len in zip(pages, orig_lengths):
         text = page.get("raw_content", "")
-        if len(text) > max_chars:
-            page["original_length"] = len(text)
+        if orig_len > max_chars:
+            truncated = text[:max_chars] + "…"
+            page["raw_content"] = truncated
             page["truncated"] = True
-            page["raw_content"] = text[:max_chars] + "…"
+            page["original_length"] = orig_len
+            page["returned_length"] = len(truncated)
+    return orig_lengths
+
+
+def _apply_batch_budget(result: dict, orig_lengths: list[int], batch_limit: int) -> None:
+    pages = result.get("results")
+    if batch_limit <= 0 or not pages or _json_len(result) <= batch_limit:
+        return
+
+    texts = [page.get("raw_content", "") for page in pages]
+    was_truncated = [bool(page.get("truncated")) for page in pages]
+    result["batch_truncated"] = True
+    result["batch_budget_chars"] = batch_limit
+    result["truncation_note"] = (
+        "整批返回已按总字符预算裁剪以保留全部 URL 与失败清单；如需精读某页，请单独调用 web_fetch(url=..., max_chars=...)。"
+    )
+
+    # Measure structural overhead (all URLs, titles, failed_results, images/usage, and worst-case truncation fields).
+    for page, orig_len in zip(pages, orig_lengths):
+        page["raw_content"] = ""
+        page["truncated"] = True
+        page["original_length"] = orig_len
+        page["returned_length"] = orig_len
+    skeleton_len = _json_len(result)
+    body_budget = max(0, batch_limit - skeleton_len)
+
+    needs = [_json_str_len(text) for text in texts]
+    allocs = _water_fill(needs, body_budget)
+
+    for page, text, orig_len, was_trunc, alloc in zip(pages, texts, orig_lengths, was_truncated, allocs):
+        fitted = _slice_to_json_budget(text, alloc)
+        page["raw_content"] = fitted
+        if was_trunc or fitted != text:
+            page["truncated"] = True
+            page["original_length"] = orig_len
+            page["returned_length"] = len(fitted)
+        else:
+            page.pop("truncated", None)
+            page.pop("original_length", None)
+            page.pop("returned_length", None)
 
 
 @mcp.tool(output_schema=None)
@@ -339,13 +436,14 @@ async def web_fetch(
     country: str | None = None,
 ) -> str | dict:
     """Extract page text from either url or urls. Batches and metadata requests return results and failed_results.
-    Long pages are truncated to max_chars (default TAVILY_FETCH_MAX_CHARS=30000)."""
+    max_chars caps each page (default TAVILY_FETCH_MAX_CHARS=30000); batches also share a total JSON output budget (TAVILY_FETCH_BATCH_MAX_CHARS=80000)."""
     if (url is None) == (urls is None):
         raise ToolError("请提供 url 或 urls，两者只能选一个")
     targets = list(dict.fromkeys(target.strip() for target in (urls if urls is not None else [url])))
     if not all(_valid_url(target) for target in targets):
         raise ToolError("请提供有效的 HTTP(S) 网页地址")
     char_limit = max_chars if max_chars is not None else config.fetch_max_chars
+    batch_limit = config.fetch_batch_max_chars if urls is not None else 0
     _ = config.cache_ttl
     body = {
         "urls": targets,
@@ -372,15 +470,16 @@ async def web_fetch(
                 f"[内容已截断：显示前 {char_limit} / 共 {len(body_text)} 字符；如需更多内容请增大 max_chars]"
             )
         return body_text
-    _truncate_pages(pages, char_limit)
+    orig_lengths = _truncate_pages(pages, char_limit)
     result = {"results": pages, "failed_results": failed}
     if include_usage and "usage" in data:
         result["usage"] = data["usage"]
+    _apply_batch_budget(result, orig_lengths, batch_limit)
     return result
 
 
 async def _site_request(ctx: Context, operation: str, *, url: str, instructions: str,
-                        timeout: int, max_chars: int = 0, **options) -> dict:
+                        timeout: int, max_chars: int = 0, batch_max_chars: int = 0, **options) -> dict:
     cleaned_url = url.strip()
     if not _valid_url(cleaned_url):
         raise ToolError("请提供有效的 HTTP(S) 网站地址")
@@ -389,6 +488,7 @@ async def _site_request(ctx: Context, operation: str, *, url: str, instructions:
             "timeout": int(deadline), **options}
     data = await request(ctx.lifespan_context["http"], operation, body, timeout=deadline)
     result = {"base_url": data.get("base_url", cleaned_url), "response_time": data.get("response_time")}
+    orig_lengths: list[int] = []
     if operation == "map":
         result["results"] = [s for s in data["results"] if isinstance(s, str) and _valid_url(s)]
         if data["results"] and not result["results"]:
@@ -397,12 +497,14 @@ async def _site_request(ctx: Context, operation: str, *, url: str, instructions:
         pages, failed = _pages(data)
         if not pages and (data["results"] or failed):
             raise ToolError("Tavily crawl 未返回可用正文")
-        _truncate_pages(pages, max_chars)
+        orig_lengths = _truncate_pages(pages, max_chars)
         result["results"] = pages
         result["failed_results"] = failed
     for field in ("usage", "images", "favicon"):
         if options.get("include_" + field) and field in data:
             result[field] = data[field]
+    if operation != "map":
+        _apply_batch_budget(result, orig_lengths, batch_max_chars)
     return result
 
 
@@ -452,14 +554,17 @@ async def web_crawl(
     include_favicon: bool = False,
     include_usage: bool = False,
 ) -> dict:
-    """Crawl a site and extract page text. Path and domain filters accept regex. Timeout is capped at 30s."""
+    """Crawl a site and extract page text. Path and domain filters accept regex. Timeout is capped at 30s.
+    max_chars caps each page; total JSON output also shares TAVILY_FETCH_BATCH_MAX_CHARS (default 80000)."""
     char_limit = max_chars if max_chars is not None else config.fetch_max_chars
+    batch_limit = config.fetch_batch_max_chars
     return await _site_request(
         ctx, "crawl", url=url, instructions=instructions, timeout=timeout, max_chars=char_limit,
-        max_depth=max_depth, max_breadth=max_breadth, limit=limit, select_paths=select_paths,
-        select_domains=select_domains, exclude_paths=exclude_paths, exclude_domains=exclude_domains,
-        allow_external=allow_external, include_images=include_images, extract_depth=extract_depth,
-        format=format, include_favicon=include_favicon, include_usage=include_usage,
+        batch_max_chars=batch_limit, max_depth=max_depth, max_breadth=max_breadth, limit=limit,
+        select_paths=select_paths, select_domains=select_domains, exclude_paths=exclude_paths,
+        exclude_domains=exclude_domains, allow_external=allow_external, include_images=include_images,
+        extract_depth=extract_depth, format=format, include_favicon=include_favicon,
+        include_usage=include_usage,
     )
 
 
@@ -501,6 +606,7 @@ async def get_config_info() -> dict:
         "max_concurrency": config.max_concurrency,
         "cache_ttl_seconds": config.cache_ttl,
         "fetch_max_chars": config.fetch_max_chars,
+        "fetch_batch_max_chars": config.fetch_batch_max_chars,
         "deadline_seconds": DEADLINE,
     }
 

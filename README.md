@@ -31,7 +31,7 @@
 - `TAVILY_API_URL` 填 API 根地址，不追加 `/search` 或 `/mcp`。直连官方 API 只需 `TAVILY_API_KEY`，删除另外两项，默认地址为 `https://api.tavily.com`。
 - `TAVILY_PROXY_MANAGER=true` 在搜索时附加 `?no_cache=true`，并通过原生 `/mcp` 的 `tavily-usage` 查用量。[部分代理版本](https://github.com/xuncv/TavilyProxyManager/blob/672f3a0a6e0b45f50a695d7cf568b6fe7338d2ac/server/internal/services/cache_service.go#L128)的缓存键未包含日期等参数。支持该选项的代理会跳过读取缓存，仍可能写入缓存或记录请求，重复搜索可能增加费用。
 - `TAVILY_SEARCH_TIMEOUT` 可选配置单次搜索超时秒数（1–30，默认 15）；`TAVILY_MAX_CONCURRENCY` 可选配置批量搜索最大并发数（1–5，默认 5），用于适配限流代理。
-- `TAVILY_CACHE_TTL` 可选配置本进程内存缓存秒数（0–3600，默认 60，设为 0 关闭），按完整请求参数缓存 `search` 与 `extract`，避免代理缓存键缺陷并减少重复请求额度；`TAVILY_FETCH_MAX_CHARS` 可选配置单页正文默认截断上限（默认 30000 字符，设为 0 关闭）。
+- `TAVILY_CACHE_TTL` 可选配置本进程内存缓存秒数（0–3600，默认 60，设为 0 关闭），按完整请求参数缓存 `search` 与 `extract`，避免代理缓存键缺陷并减少重复请求额度；`TAVILY_FETCH_MAX_CHARS` 可选配置单页正文默认截断上限（默认 30000 字符，设为 0 关闭）；`TAVILY_FETCH_BATCH_MAX_CHARS` 可选配置批量 `web_fetch`/`web_crawl` 整次 JSON 输出总字符预算（默认 80000，范围 2000–500000，设为 0 关闭）。
 - 删除旧的 `GROK_*` 和 `FIRECRAWL_*`。如保留 `TAVILY_ENABLED=false`，所有上游调用都会被禁用。启动命令也可使用 `tavily-search`。
 - 保存后重新连接该服务并刷新客户端工具列表。要固定版本，可将分支换成已验收的完整提交 SHA。回退时使用 `@codex/archive-grok-tavily-0.2.3`，恢复原来的 Grok 配置并重新连接。
 
@@ -89,7 +89,7 @@
 
 ### 提取与爬取
 
-`web_fetch` 的 `url` 与 `urls` 二选一。批量支持 1 到 20 个网址（自动去重），或在单页请求中启用图片、图标、用量以返回结构化数据。部分失败时保留 `results` 和 `failed_results`，全部无正文时返回 MCP 工具错误。可选 `extract_depth=advanced`、`format=text` 与 `max_chars`（500–200000，默认按 `TAVILY_FETCH_MAX_CHARS=30000` 截断超长正文并标明原长度），其他过滤选项以实际服务支持为准。遇到 URL 校验或访问限制时，可引用已有搜索摘录并标明未取得正文。
+`web_fetch` 的 `url` 与 `urls` 二选一。批量支持 1 到 20 个网址（自动去重），或在单页请求中启用图片、图标、用量以返回结构化数据。部分失败时保留 `results` 和 `failed_results`，全部无正文时返回 MCP 工具错误。可选 `extract_depth=advanced`、`format=text` 与 `max_chars`（500–200000，控制**单页**上限，默认 `TAVILY_FETCH_MAX_CHARS=30000`）。批量 `urls` 与 `web_crawl` 额外受**整批总输出预算**约束（`TAVILY_FETCH_BATCH_MAX_CHARS=80000`），超限时优先完整保留全部页面 URL 与 `failed_results`，再将剩余预算按短页优先、长页均分的方式分配给正文（被裁页面标注 `truncated`、`original_length`、`returned_length`），避免被宿主按字符硬截断破坏 JSON。遇到 URL 校验或访问限制时，可引用已有搜索摘录并标明未取得正文。
 
 `web_map` 和 `web_crawl` 默认深度 1、宽度 20、关闭站外链接。可传 `instructions`、`select_paths`、`exclude_paths`、`select_domains`、`exclude_domains`、`allow_external`。路径和域名使用正则表达式。单次上游请求设 30 秒上限，旧参数 `timeout` 在 10 到 150 秒内有效，超过 30 秒按 30 秒执行。先从较小的 `limit` 开始，爬取多页会增加正文长度和用量。
 

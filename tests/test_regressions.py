@@ -27,6 +27,7 @@ def upstream(monkeypatch):
     monkeypatch.delenv("TAVILY_SEARCH_TIMEOUT", raising=False)
     monkeypatch.delenv("TAVILY_MAX_CONCURRENCY", raising=False)
     monkeypatch.delenv("TAVILY_FETCH_MAX_CHARS", raising=False)
+    monkeypatch.delenv("TAVILY_FETCH_BATCH_MAX_CHARS", raising=False)
     monkeypatch.setenv("GROK_API_URL", "https://unused.invalid")
     monkeypatch.setenv("GROK_API_KEY", "unused")
     monkeypatch.setenv("FIRECRAWL_API_KEY", "unused")
@@ -85,6 +86,7 @@ async def test_mcp_surface_and_redacted_config(client, upstream):
     assert info["provider"] == "tavily" and info["key_configured"]
     assert info["search_timeout_seconds"] == 15.0 and info["max_concurrency"] == 5
     assert info["cache_ttl_seconds"] == 0.0 and info["fetch_max_chars"] == 30000
+    assert info["fetch_batch_max_chars"] == 80000
     assert "credential" not in str(info) and "api.example" not in str(info)
     assert upstream[0] == []
 
@@ -767,3 +769,129 @@ def test_response_cache_ttl_and_lru_eviction(monkeypatch):
     assert cache.get("k2") is None  # LRU evicted
     now[0] = 111.0
     assert cache.get("k1") is None  # TTL expired
+
+
+@pytest.mark.asyncio
+async def test_web_fetch_batch_budget_water_filling_preserves_short_pages_and_failures(client, upstream):
+    long_urls = [f"https://long{i}.example/article" for i in range(1, 6)]
+    short_url = "https://short.example/note"
+    failed_url = "https://broken.example/403"
+    # Include newlines, quotes and CJK to exercise JSON escaping length accounting.
+    long_body = ('正文"段落"\n' * 5000)[:31000]
+    assert len(long_body) == 31000
+    short_body = "短文内容" * 200  # 800 chars
+
+    upstream[1].append({
+        "results": [
+            *({"url": u, "title": f"Long {i}", "raw_content": long_body} for i, u in enumerate(long_urls, 1)),
+            {"url": short_url, "title": "Short Note", "raw_content": short_body},
+        ],
+        "failed_results": [{"url": failed_url, "error": "Access denied"}],
+    })
+
+    raw_result = await client.call_tool("web_fetch", {"urls": [*long_urls, short_url, failed_url]})
+    serialized = raw_result.content[0].text
+    assert len(serialized) <= 80000
+    payload = json.loads(serialized)
+
+    assert payload["batch_truncated"] is True
+    assert payload["batch_budget_chars"] == 80000
+    assert "web_fetch(url=..., max_chars=...)" in payload["truncation_note"]
+    assert [p["url"] for p in payload["results"]] == [*long_urls, short_url]
+    assert payload["failed_results"] == [{"url": failed_url, "error": "访问被拒绝"}]
+
+    # Short page stays completely intact and unmarked.
+    short_page = payload["results"][-1]
+    assert short_page["raw_content"] == short_body
+    assert "truncated" not in short_page and "original_length" not in short_page
+
+    # Long pages share the remaining budget fairly and expose full metadata.
+    long_pages = payload["results"][:-1]
+    returned_lengths = [p["returned_length"] for p in long_pages]
+    assert all(p["truncated"] is True and p["original_length"] == 31000 for p in long_pages)
+    assert all(p["returned_length"] == len(p["raw_content"]) for p in long_pages)
+    assert max(returned_lengths) - min(returned_lengths) <= 2
+    assert min(returned_lengths) > 10000
+
+
+@pytest.mark.asyncio
+async def test_web_fetch_batch_budget_with_metadata_and_crawl(client, upstream):
+    urls = [f"https://meta{i}.example/p" for i in range(1, 5)]
+    body = "m" * 31000
+    upstream[1].extend([
+        {
+            "results": [
+                {"url": u, "title": f"Meta {i}", "raw_content": body,
+                 "images": [f"{u}/img.png"], "favicon": f"{u}/fav.ico"}
+                for i, u in enumerate(urls, 1)
+            ],
+            "failed_results": [{"url": "https://fail.example", "error": "Not found"}],
+            "usage": {"credits": 2},
+        },
+        {
+            "results": [{"url": u, "title": f"Crawl {i}", "raw_content": body} for i, u in enumerate(urls, 1)],
+            "usage": {"credits": 3},
+        },
+    ])
+
+    raw_fetch = await client.call_tool(
+        "web_fetch",
+        {"urls": urls, "include_images": True, "include_favicon": True, "include_usage": True},
+    )
+    fetch_text = raw_fetch.content[0].text
+    assert len(fetch_text) <= 80000
+    fetched = json.loads(fetch_text)
+    assert fetched["usage"] == {"credits": 2}
+    assert fetched["failed_results"] == [{"url": "https://fail.example", "error": "页面不存在或无法访问"}]
+    assert all(p["images"] and p["favicon"] and p["truncated"] for p in fetched["results"])
+
+    raw_crawl = await client.call_tool("web_crawl", {"url": urls[0], "include_usage": True})
+    crawl_text = raw_crawl.content[0].text
+    assert len(crawl_text) <= 80000
+    crawled = json.loads(crawl_text)
+    assert crawled["batch_truncated"] is True and crawled["usage"] == {"credits": 3}
+    assert len(crawled["results"]) == 4
+
+
+@pytest.mark.asyncio
+async def test_web_fetch_batch_budget_disabled_tight_single_url_and_invalid_env(client, upstream, monkeypatch):
+    urls = [f"https://cap{i}.example/doc" for i in range(1, 5)]
+    body = "a" * 30000
+
+    # 1. Disabled batch budget (0) preserves full per-page bodies (> 80000 total).
+    monkeypatch.setenv("TAVILY_FETCH_BATCH_MAX_CHARS", "0")
+    upstream[1].append({"results": [{"url": u, "raw_content": body} for u in urls]})
+    raw_unlimited = await client.call_tool("web_fetch", {"urls": urls})
+    assert len(raw_unlimited.content[0].text) > 120000
+    unlimited = json.loads(raw_unlimited.content[0].text)
+    assert "batch_truncated" not in unlimited
+
+    # 2. Tight batch budget (2000) still yields valid JSON with all URLs and failed_results intact.
+    monkeypatch.setenv("TAVILY_FETCH_BATCH_MAX_CHARS", "2000")
+    upstream[1].append({
+        "results": [{"url": u, "title": f"Doc {i}", "raw_content": body} for i, u in enumerate(urls, 1)],
+        "failed_results": [{"url": "https://err.example", "error": "Timeout"}],
+    })
+    raw_tight = await client.call_tool("web_fetch", {"urls": urls})
+    tight_text = raw_tight.content[0].text
+    assert len(tight_text) <= 2000
+    tight = json.loads(tight_text)
+    assert [p["url"] for p in tight["results"]] == urls
+    assert tight["failed_results"] == [{"url": "https://err.example", "error": "提取超时"}]
+
+    # 3. Single URL call with explicit max_chars is NOT clamped by batch budget.
+    big_single = "s" * 100000
+    upstream[1].append({"results": [{"url": A, "raw_content": big_single}], "usage": {"credits": 1}})
+    single_meta = await call(client, "web_fetch", url=A, max_chars=90000, include_usage=True)
+    assert single_meta["results"][0]["returned_length"] == 90001
+    assert "batch_truncated" not in single_meta
+
+    # 4. All-failed batch still raises ToolError even when batch budget is enabled.
+    upstream[1].append({"results": [], "failed_results": [{"url": A, "error": "Access denied"}]})
+    assert "访问被拒绝" in await error(client, "web_fetch", urls=[A, B])
+
+    # 5. Invalid TAVILY_FETCH_BATCH_MAX_CHARS is rejected locally without network.
+    for bad in ("1999", "500001", "abc"):
+        monkeypatch.setenv("TAVILY_FETCH_BATCH_MAX_CHARS", bad)
+        assert "TAVILY_FETCH_BATCH_MAX_CHARS" in await error(client, "web_fetch", urls=[A])
+    assert not upstream[1]

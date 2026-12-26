@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.5 - 2026-12-26
+
+- Add a total serialized JSON output budget (`TAVILY_FETCH_BATCH_MAX_CHARS`, default `80000`, `0` disables) for batched `web_fetch(urls=[...])` and `web_crawl`, preventing host-side hard truncation (such as Open WebUI's 100,000-char limit) from dropping trailing URLs, `failed_results`, or breaking JSON.
+- Preserve all page metadata and complete `failed_results` first, then allocate remaining JSON-escaped body budget via water-filling so short pages stay intact while long pages share remaining budget fairly and report `truncated`, `original_length`, and `returned_length` alongside a single-page deep-read hint.
+- Expose `fetch_batch_max_chars` in `get_config_info`.
+
 ## 0.3.4 - 2026-12-13
 
 - Add cross-query URL deduplication to batched `web_search` (`deduplicate=true` by default, reporting `duplicate_urls_skipped` when repeated URLs are omitted).

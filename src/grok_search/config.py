@@ -11,6 +11,9 @@ DEFAULT_CACHE_TTL = 60.0
 MAX_CACHE_TTL = 3600.0
 DEFAULT_FETCH_MAX_CHARS = 30000
 MAX_FETCH_CHARS = 200000
+DEFAULT_FETCH_BATCH_MAX_CHARS = 80000
+MIN_FETCH_BATCH_CHARS = 2000
+MAX_FETCH_BATCH_CHARS = 500000
 
 
 def _enabled(name: str, default: str = "false") -> bool:
@@ -93,6 +96,19 @@ class Config:
             raise ToolError("TAVILY_FETCH_MAX_CHARS 必须是 0 或 500 到 200000 之间的整数") from None
         if value != 0 and not (500 <= value <= MAX_FETCH_CHARS):
             raise ToolError("TAVILY_FETCH_MAX_CHARS 必须是 0 或 500 到 200000 之间的整数")
+        return value
+
+    @property
+    def fetch_batch_max_chars(self) -> int:
+        raw = os.getenv("TAVILY_FETCH_BATCH_MAX_CHARS", "").strip()
+        if not raw:
+            return DEFAULT_FETCH_BATCH_MAX_CHARS
+        try:
+            value = int(raw)
+        except ValueError:
+            raise ToolError("TAVILY_FETCH_BATCH_MAX_CHARS 必须是 0 或 2000 到 500000 之间的整数") from None
+        if value != 0 and not (MIN_FETCH_BATCH_CHARS <= value <= MAX_FETCH_BATCH_CHARS):
+            raise ToolError("TAVILY_FETCH_BATCH_MAX_CHARS 必须是 0 或 2000 到 500000 之间的整数")
         return value
 
     @property
