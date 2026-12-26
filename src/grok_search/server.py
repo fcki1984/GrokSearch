@@ -138,6 +138,7 @@ async def web_search(
 ) -> dict:
     """Search with query or parallel queries. Each returns excerpts, URLs and a session_id.
     Batch queries deduplicate repeated URLs across terms by default (set deduplicate=False to keep all).
+    Oversized batches may trim raw pages and optional data. Check batch_truncated and use get_sources or web_fetch.
     Use time_range or start_date/end_date (YYYY-MM-DD or ISO timestamp with offset).
     Timestamps filter publication time, default to news and exclude answer/images. Country requires general."""
     if (query is None) == (queries is None):
@@ -158,6 +159,7 @@ async def web_search(
         raise ToolError("chunks_per_source 仅适用于 search_depth=advanced")
     search_timeout = config.search_timeout
     max_concurrency = config.max_concurrency
+    batch_limit = config.search_batch_max_chars if queries is not None else 0
     _ = config.cache_ttl
     limit = max_results if max_results is not None else (extra_sources or 5)
     options = {
@@ -213,7 +215,9 @@ async def web_search(
     if not results:
         reasons = "；".join(f"[{i}] {item['error']}" for i, item in enumerate(failed, 1))
         raise ToolError(f"批量搜索全部失败：{reasons}")
-    return {"results": results, "failed_results": failed}
+    batch = {"results": results, "failed_results": failed}
+    _apply_search_budget(batch, batch_limit)
+    return batch
 
 
 async def _search_result(
@@ -381,9 +385,59 @@ def _truncate_pages(pages: list[dict], max_chars: int) -> list[int]:
     return orig_lengths
 
 
+def _batch_overflow(result: dict, limit: int) -> None:
+    """Even mandatory identifiers may not fit. Keep failure details whenever possible."""
+    failures = result.get("failed_results", [])
+    summary = {
+        "batch_budget_chars": limit, "batch_truncated": True,
+        "error": "整批定位信息已超过返回上限，请缩小范围或分批重试。",
+        "results": [], "omitted_results": len(result.get("results", [])),
+        "failed_results": failures,
+    }
+    if _json_len(summary) > limit:
+        summary["omitted_failures"] = len(failures)
+        summary["failed_results"] = []
+    result.clear()
+    result.update(summary)
+
+
+def _apply_search_budget(batch: dict, limit: int) -> None:
+    if not limit or _json_len(batch) <= limit:
+        return
+    batch.update(batch_truncated=True, batch_budget_chars=limit,
+                 truncation_note="已裁剪批量结果。用 get_sources 查看各检索词的来源，按需用 web_fetch 读取原文。")
+    bodies = []
+    for row in batch["results"]:
+        for url, text in row.get("raw_content", {}).items():
+            bodies.append((row["raw_content"], url, text))
+            row["raw_content"][url] = ""
+    if _json_len(batch) > limit:
+        for row in batch["results"]:
+            omitted = [k for k in ("images", "answer", "usage", "raw_content") if k in row]
+            for key in omitted:
+                del row[key]
+            if omitted:
+                row["omitted_fields"] = omitted
+        bodies = []
+    if _json_len(batch) > limit:
+        for row in batch["results"]:
+            bodies.append((row, "content", row["content"]))
+            row["content"] = ""
+    # Preserve query/session mapping and partial failures before sharing the remaining text budget.
+    left = limit - _json_len(batch)
+    if left < len(bodies):
+        _batch_overflow(batch, limit)
+        return
+    allocations = _water_fill([_json_str_len(text) for _, _, text in bodies], left)
+    for (owner, key, text), cap in zip(bodies, allocations):
+        owner[key] = _slice_to_json_budget(text, cap)
+    if _json_len(batch) > limit:
+        _batch_overflow(batch, limit)
+
+
 def _apply_batch_budget(result: dict, orig_lengths: list[int], batch_limit: int) -> None:
     pages = result.get("results")
-    if batch_limit <= 0 or not pages or _json_len(result) <= batch_limit:
+    if batch_limit <= 0 or _json_len(result) <= batch_limit:
         return
 
     texts = [page.get("raw_content", "") for page in pages]
@@ -400,8 +454,22 @@ def _apply_batch_budget(result: dict, orig_lengths: list[int], batch_limit: int)
         page["truncated"] = True
         page["original_length"] = orig_len
         page["returned_length"] = orig_len
+    # Do not let optional metadata displace every page body. Drop large fields
+    # only when needed and tell the caller exactly what was omitted.
+    reserve = sum(min(_json_str_len(text), 128) for text in texts)
     skeleton_len = _json_len(result)
-    body_budget = max(0, batch_limit - skeleton_len)
+    for key in ("images", "favicon", "usage", "title", "response_time", "base_url"):
+        if skeleton_len + reserve <= batch_limit:
+            break
+        for obj in [result, *pages]:
+            if key in obj:
+                value = obj.pop(key)
+                obj.setdefault("omitted_fields", {})[key] = len(value) if isinstance(value, list) else 1
+        skeleton_len = _json_len(result)
+    if skeleton_len + len(pages) > batch_limit:
+        _batch_overflow(result, batch_limit)
+        return
+    body_budget = batch_limit - skeleton_len
 
     needs = [_json_str_len(text) for text in texts]
     allocs = _water_fill(needs, body_budget)
@@ -417,6 +485,8 @@ def _apply_batch_budget(result: dict, orig_lengths: list[int], batch_limit: int)
             page.pop("truncated", None)
             page.pop("original_length", None)
             page.pop("returned_length", None)
+    if _json_len(result) > batch_limit:
+        _batch_overflow(result, batch_limit)
 
 
 @mcp.tool(output_schema=None)
@@ -607,6 +677,7 @@ async def get_config_info() -> dict:
         "cache_ttl_seconds": config.cache_ttl,
         "fetch_max_chars": config.fetch_max_chars,
         "fetch_batch_max_chars": config.fetch_batch_max_chars,
+        "search_batch_max_chars": config.search_batch_max_chars,
         "deadline_seconds": DEADLINE,
     }
 

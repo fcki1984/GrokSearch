@@ -28,6 +28,7 @@ def upstream(monkeypatch):
     monkeypatch.delenv("TAVILY_MAX_CONCURRENCY", raising=False)
     monkeypatch.delenv("TAVILY_FETCH_MAX_CHARS", raising=False)
     monkeypatch.delenv("TAVILY_FETCH_BATCH_MAX_CHARS", raising=False)
+    monkeypatch.delenv("TAVILY_SEARCH_BATCH_MAX_CHARS", raising=False)
     monkeypatch.setenv("GROK_API_URL", "https://unused.invalid")
     monkeypatch.setenv("GROK_API_KEY", "unused")
     monkeypatch.setenv("FIRECRAWL_API_KEY", "unused")
@@ -895,3 +896,89 @@ async def test_web_fetch_batch_budget_disabled_tight_single_url_and_invalid_env(
         monkeypatch.setenv("TAVILY_FETCH_BATCH_MAX_CHARS", bad)
         assert "TAVILY_FETCH_BATCH_MAX_CHARS" in await error(client, "web_fetch", urls=[A])
     assert not upstream[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["web_fetch", "web_crawl"])
+async def test_metadata_overflow_preserves_each_body_and_failures(client, upstream, tool):
+    urls = [f"https://news.example/{i}" for i in range(5)]
+    images = [A + str(i) + "x" * 180 for i in range(120)]
+    upstream[1].append({
+        "results": [{"url": url, "raw_content": '中\n"\\💡' * 6200, "images": images} for url in urls],
+        "failed_results": [{"url": B, "error": "Timeout"}],
+    })
+    args = {"urls": urls + [B]} if tool == "web_fetch" else {"url": A}
+    result = await client.call_tool(tool, {**args, "include_images": True})
+    text = result.content[0].text
+    assert len(text) <= 80000
+    payload = json.loads(text)
+    assert payload["failed_results"] == [{"url": B, "error": "提取超时"}]
+    assert [page["url"] for page in payload["results"]] == urls
+    for page in payload["results"]:
+        assert page["omitted_fields"]["images"] == len(images) and "images" not in page
+        assert page["truncated"] and len(page["raw_content"]) == page["returned_length"] > 5000
+
+
+@pytest.mark.asyncio
+async def test_batch_oversized_locators_and_empty_crawl_have_bounded_recovery(client, upstream, monkeypatch):
+    monkeypatch.setenv("TAVILY_FETCH_BATCH_MAX_CHARS", "2000")
+    huge = A + "l" * 5000
+    for failed in (B, huge + "failed"):
+        upstream[1].append({"results": [{"url": huge, "raw_content": "sample"}],
+                            "failed_results": [{"url": failed, "error": "Timeout"}]})
+        reply = await client.call_tool("web_fetch", {"urls": [huge, failed]})
+        assert len(reply.content[0].text) <= 2000
+        data = json.loads(reply.content[0].text)
+        assert data["omitted_results"] == 1 and "分批" in data["error"]
+        if failed == B:
+            assert data["failed_results"][0]["url"] == B
+        else:
+            assert data["omitted_failures"] == 1 and not data["failed_results"]
+    upstream[1].append({"results": [], "images": [huge]})
+    data = await call(client, "web_crawl", url=A, include_images=True)
+    assert data["results"] == [] and data["omitted_fields"] == {"images": 1}
+
+
+@pytest.mark.asyncio
+async def test_search_batch_bounds_actual_mcp_text_and_preserves_sessions(client, upstream, monkeypatch):
+    assert (await call(client, "get_config_info"))["search_batch_max_chars"] == 80000
+    monkeypatch.setenv("TAVILY_FETCH_BATCH_MAX_CHARS", "0")
+    body = '标记"\\\n' * 16000
+    upstream[1].extend([{"results": [{"url": u, "content": "excerpt", "raw_content": body}]}
+                        for u in (A, B)] + [httpx.ReadTimeout("secret")])
+    reply = await client.call_tool("web_search", {"queries": ["first", "second", "slow"],
+                                                   "include_raw_content": True})
+    text = reply.content[0].text
+    assert len(text) <= 80000
+    data = json.loads(text)
+    assert data["batch_truncated"] and data["batch_budget_chars"] == 80000
+    assert data["failed_results"][0]["query"] == "slow" and "secret" not in text
+    assert [r["query"] for r in data["results"]] == ["first", "second"]
+    for row, url in zip(data["results"], [A, B]):
+        clipped = row["raw_content"][url]
+        assert len(clipped) > 10000 and clipped.endswith("…") and body.startswith(clipped[:-1])
+        sources = await call(client, "get_sources", session_id=row["session_id"])
+        assert sources["sources"][0]["url"] == url
+
+
+@pytest.mark.asyncio
+async def test_search_optional_metadata_tiny_budget_split_and_single_query(client, upstream, monkeypatch):
+    large = "文" * 6000
+    monkeypatch.setenv("TAVILY_SEARCH_BATCH_MAX_CHARS", "2000")
+    upstream[1].extend([{"results": [{"url": A, "title": large}], "images": [large]}, {"results": []}])
+    reply = await client.call_tool("web_search", {"queries": ["first", "second"], "include_images": True})
+    assert len(reply.content[0].text) <= 2000
+    first = json.loads(reply.content[0].text)["results"][0]
+    assert "images" in first["omitted_fields"] and first["content"].endswith("…")
+    assert (await call(client, "get_sources", session_id=first["session_id"]))["sources"][0]["title"] == large
+    upstream[1].append({"results": []})
+    tiny = await call(client, "web_search", queries=[large])
+    assert tiny["omitted_results"] == 1 and "分批" in tiny["error"]
+    for setting, args in [("0", {"queries": ["ok"]}), ("2000", {"query": "ok"})]:
+        monkeypatch.setenv("TAVILY_SEARCH_BATCH_MAX_CHARS", setting)
+        upstream[1].append({"results": [{"url": A, "raw_content": large}]})
+        result = await call(client, "web_search", **args, include_raw_content=True)
+        assert "batch_truncated" not in result and large in str(result)
+    for invalid in ("1999", "500001", "invalid"):
+        monkeypatch.setenv("TAVILY_SEARCH_BATCH_MAX_CHARS", invalid)
+        assert "TAVILY_SEARCH_BATCH_MAX_CHARS" in await error(client, "web_search", queries=["first"])

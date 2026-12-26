@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.6 - 2026-12-13
+
+- Bound serialized extraction and crawl batches even when images, titles or other metadata exceed the budget. Report omitted fields or ask for smaller batches if essential identifiers cannot fit.
+- Add an independent search batch limit, `TAVILY_SEARCH_BATCH_MAX_CHARS` (default `80000`, `0` disables), exposed as `search_batch_max_chars` by `get_config_info`. Prioritize session IDs and partial failures over raw pages and optional data. Single queries and upstream concurrency are unchanged.
+
 ## 0.3.5 - 2026-12-26
 
 - Add a total serialized JSON output budget (`TAVILY_FETCH_BATCH_MAX_CHARS`, default `80000`, `0` disables) for batched `web_fetch(urls=[...])` and `web_crawl`, preventing host-side hard truncation (such as Open WebUI's 100,000-char limit) from dropping trailing URLs, `failed_results`, or breaking JSON.
